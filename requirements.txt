@@ -1,25 +1,23 @@
-opencv-python>=4.8.0
-mediapipe>=0.10.0
-pyautogui>=0.9.54
-numpy>=1.24.0
-vosk>=0.3.45
-pyaudio>=0.2.13
 # ── Core computer vision & face tracking ──────────────────────────────────────
 opencv-python>=4.8.0
-mediapipe>=0.10.0
+mediapipe>=0.10.0,<0.11.0
+protobuf>=3.20.3,<4.0.0
 numpy>=1.24.0
 
 # ── GUI automation ─────────────────────────────────────────────────────────────
 pyautogui>=0.9.54
 
 # ── Audio / speech recognition ────────────────────────────────────────────────
+sounddevice>=0.5.0               # Primary audio stream backend (Vosk listeners)
 pyaudio>=0.2.13
-SpeechRecognition>=3.10.0    # Google Web Speech API (online fallback)
-vosk>=0.3.45                  # Offline speech recognition (requires model/ folder)
-pyttsx3>=2.90                 # Text-to-speech feedback
+SpeechRecognition>=3.10.0        # Optional Google Web Speech API fallback
+vosk>=0.3.45                     # Offline speech recognition (model/ & model-en-in/)
+pyttsx3>=2.90                    # Text-to-speech feedback
+comtypes>=1.4.0; sys_platform == "win32"   # Windows SAPI5 speech driver for pyttsx3
+pywin32>=306; sys_platform == "win32"      # Windows COM / window management support
 
 # ── Input control & macro recording ───────────────────────────────────────────
-pynput>=1.7.6                 # Keyboard/mouse control + macro recording
+pynput>=1.7.6                    # Keyboard/mouse control + macro recording
 
 # ── OCR: smart click & screen reader ──────────────────────────────────────────
 # NOTE: pytesseract also requires the Tesseract binary to be installed:
@@ -27,12 +25,15 @@ pynput>=1.7.6                 # Keyboard/mouse control + macro recording
 #   Linux   : sudo apt install tesseract-ocr
 #   macOS   : brew install tesseract
 pytesseract>=0.3.10
-Pillow>=9.0.0                 # Screenshot processing for OCR
+Pillow>=9.0.0                    # Screenshot processing for OCR
 
 # ── Window management ─────────────────────────────────────────────────────────
 # pygetwindow: switch windows by title (works best on Windows)
 # On Linux, wmctrl is used instead — install with: sudo apt install wmctrl
-pygetwindow>=0.0.9            # pip install pygetwindow  (Windows / macOS)
+pygetwindow>=0.0.9               # pip install pygetwindow (Windows / macOS)
+
+# ── Packaging (optional — needed only to rebuild MotionQ.exe with MotionQ.spec)
+pyinstaller>=6.0.0
 
 # ── On-screen keyboard ────────────────────────────────────────────────────────
 # tkinter is part of the Python standard library on most systems.

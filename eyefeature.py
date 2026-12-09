@@ -9,7 +9,7 @@ pyautogui.FAILSAFE = False
 pyautogui.PAUSE = 0.001
 
 class EyeTrackingMouse:
-    def __init__(self, smoothing_frames=7, sensitivity=3.0):
+    def __init__(self, smoothing_frames=7, sensitivity=3.0, jitter_deadzone_px=2.0):
         self.mp_face_mesh = mp.solutions.face_mesh
         self.face_mesh = self.mp_face_mesh.FaceMesh(
             max_num_faces=1,
@@ -23,17 +23,31 @@ class EyeTrackingMouse:
         self.x_coords = deque(maxlen=smoothing_frames)
         self.y_coords = deque(maxlen=smoothing_frames)
         self.sensitivity = sensitivity
+        self.jitter_deadzone_px = float(jitter_deadzone_px)
+        self._last_cursor_x = None
+        self._last_cursor_y = None
         
         self.blink_threshold = 0.018
+        self.blink_open_threshold = 0.022
 
-        # Double Blink State Machine
+        # Distance-invariant Eye Aspect Ratio (EAR) adaptive baseline & state
+        self._open_ear = None
+        self._using_ear = False
+        self._last_metric = 0.0
+        self._last_close_thr = 0.17
+
+        # Double Blink State Machine (OPEN -> CLOSED -> OPEN cycles)
         self.blink_state = "IDLE"
-        self.blink_start_time = 0
-        self.blink_end_time = 0
-        self.double_blink_window = 0.5
-        self.min_blink_duration = 0.04
-        self.max_blink_duration = 0.4
-        self.click_cooldown = 0
+        self.blink_start_time = 0.0
+        self.blink_end_time = 0.0
+        self.double_blink_window = 0.75
+        self.min_blink_duration = 0.025
+        self.max_blink_duration = 0.50
+        self.min_inter_blink_gap = 0.065
+        self.click_cooldown_sec = 0.85
+        self._last_click_time = 0.0
+        self._eyes_closed = False
+        self._wait_for_open = False
         
         self.last_message = ""
         self.last_message_color = (255, 255, 255)
@@ -44,12 +58,25 @@ class EyeTrackingMouse:
         self.LEFT_EYE_BOTTOM = 145
         self.RIGHT_EYE_TOP = 386
         self.RIGHT_EYE_BOTTOM = 374
+        self.LEFT_EYE_EAR_PAIRS = ((160, 144), (158, 153))
+        self.RIGHT_EYE_EAR_PAIRS = ((385, 380), (387, 373))
+        self.LEFT_EYE_CORNERS = (33, 133)
+        self.RIGHT_EYE_CORNERS = (362, 263)
         self.LEFT_IRIS = [474, 475, 476, 477]
         self.RIGHT_IRIS = [469, 470, 471, 472]
         
         self.is_calibrated = False
         self.iris_range_x = None
         self.iris_range_y = None
+
+    def reset_blink_state(self):
+        """Reset transient blink FSM state between sessions/modes."""
+        self.blink_state = "IDLE"
+        self.blink_start_time = 0.0
+        self.blink_end_time = 0.0
+        self._eyes_closed = False
+        self._wait_for_open = False
+        self._open_ear = None
         
     def get_iris_position(self, landmarks, frame_w, frame_h):
         left_iris_x = np.mean([landmarks[i].x for i in self.LEFT_IRIS])
@@ -61,12 +88,60 @@ class EyeTrackingMouse:
         avg_y = (left_iris_y + right_iris_y) / 2
         
         return avg_x, avg_y
+
+    @staticmethod
+    def _landmark_dist(a, b, frame_w, frame_h):
+        return float(np.hypot((a.x - b.x) * frame_w, (a.y - b.y) * frame_h))
     
-    def detect_blink(self, landmarks, frame_h):
-        left_eye_height = abs(landmarks[self.LEFT_EYE_TOP].y - landmarks[self.LEFT_EYE_BOTTOM].y) * frame_h
-        right_eye_height = abs(landmarks[self.RIGHT_EYE_TOP].y - landmarks[self.RIGHT_EYE_BOTTOM].y) * frame_h
+    def detect_blink(self, landmarks, frame_h, frame_w=None):
+        w = frame_w if frame_w else int(round(max(frame_h, 1) * 4 / 3))
+        h = max(frame_h, 1)
+
+        l_outer, l_inner = landmarks[self.LEFT_EYE_CORNERS[0]], landmarks[self.LEFT_EYE_CORNERS[1]]
+        r_outer, r_inner = landmarks[self.RIGHT_EYE_CORNERS[0]], landmarks[self.RIGHT_EYE_CORNERS[1]]
+
+        # Prefer distance-invariant EAR when eye corner landmarks are present;
+        # fall back to normalized vertical height for minimal synthetic fixtures.
+        if abs(l_outer.x - l_inner.x) > 0.005 and abs(r_outer.x - r_inner.x) > 0.005:
+            l_w = max(1e-6, self._landmark_dist(l_outer, l_inner, w, h))
+            r_w = max(1e-6, self._landmark_dist(r_outer, r_inner, w, h))
+            l_v = sum(self._landmark_dist(landmarks[t], landmarks[b], w, h) for t, b in self.LEFT_EYE_EAR_PAIRS) / len(self.LEFT_EYE_EAR_PAIRS)
+            r_v = sum(self._landmark_dist(landmarks[t], landmarks[b], w, h) for t, b in self.RIGHT_EYE_EAR_PAIRS) / len(self.RIGHT_EYE_EAR_PAIRS)
+            ear = ((l_v / l_w) + (r_v / r_w)) / 2.0
+
+            if self._open_ear is None:
+                self._open_ear = max(0.20, min(0.36, ear))
+
+            close_thr = min(0.185, max(0.12, self._open_ear * 0.65))
+            open_thr = min(0.225, max(0.16, self._open_ear * 0.80))
+            self._using_ear = True
+            self._last_metric = ear
+            self._last_close_thr = close_thr
+
+            if self._eyes_closed:
+                if ear >= open_thr:
+                    self._eyes_closed = False
+            else:
+                if ear < close_thr:
+                    self._eyes_closed = True
+                elif ear >= open_thr:
+                    self._open_ear = 0.96 * self._open_ear + 0.04 * min(0.38, ear)
+            return self._eyes_closed
+
+        left_eye_height = abs(landmarks[self.LEFT_EYE_TOP].y - landmarks[self.LEFT_EYE_BOTTOM].y) * h
+        right_eye_height = abs(landmarks[self.RIGHT_EYE_TOP].y - landmarks[self.RIGHT_EYE_BOTTOM].y) * h
         avg_eye_height = (left_eye_height + right_eye_height) / 2
-        return avg_eye_height < self.blink_threshold * frame_h
+        ratio = avg_eye_height / h
+        self._using_ear = False
+        self._last_metric = ratio
+        self._last_close_thr = self.blink_threshold
+        if self._eyes_closed:
+            if ratio >= self.blink_open_threshold:
+                self._eyes_closed = False
+        else:
+            if ratio < self.blink_threshold:
+                self._eyes_closed = True
+        return self._eyes_closed
     
     def smooth_coordinates(self, x, y):
         self.x_coords.append(x)
@@ -111,53 +186,78 @@ class EyeTrackingMouse:
             screen_x, screen_y = self.map_to_screen(iris_x, iris_y, frame_w, frame_h)
             smooth_x, smooth_y = self.smooth_coordinates(screen_x, screen_y)
 
-            is_blinking = self.detect_blink(landmarks, frame_h)
+            is_blinking = self.detect_blink(landmarks, frame_h, frame_w)
 
             if not is_blinking:
-                pyautogui.moveTo(smooth_x, smooth_y, duration=0.005)
+                if (
+                    self._last_cursor_x is None
+                    or self._last_cursor_y is None
+                    or abs(smooth_x - self._last_cursor_x) >= self.jitter_deadzone_px
+                    or abs(smooth_y - self._last_cursor_y) >= self.jitter_deadzone_px
+                ):
+                    pyautogui.moveTo(smooth_x, smooth_y, duration=0.005)
+                    self._last_cursor_x = smooth_x
+                    self._last_cursor_y = smooth_y
 
-            current_time = time.time()
+            current_time = time.monotonic()
 
-            if self.click_cooldown > 0:
-                self.click_cooldown -= 1
-
-            # Double blink state machine
+            # Double blink state machine: requires two distinct OPEN -> CLOSED -> OPEN cycles
             if self.blink_state == "IDLE":
-                if is_blinking:
+                if not is_blinking:
+                    self._wait_for_open = False
+                elif not self._wait_for_open:
                     self.blink_state = "BLINK_1"
                     self.blink_start_time = current_time
 
             elif self.blink_state == "BLINK_1":
-                if not is_blinking:
+                if is_blinking:
+                    if (current_time - self.blink_start_time) > self.max_blink_duration:
+                        # Prolonged eye closure — ignore and wait until eyes reopen
+                        self.blink_state = "IDLE"
+                        self._wait_for_open = True
+                else:
                     duration = current_time - self.blink_start_time
-                    if self.min_blink_duration < duration < self.max_blink_duration:
+                    if self.min_blink_duration <= duration <= self.max_blink_duration:
                         self.blink_state = "WAIT_FOR_2"
                         self.blink_end_time = current_time
                     else:
                         self.blink_state = "IDLE"
 
             elif self.blink_state == "WAIT_FOR_2":
-                if is_blinking:
-                    self.blink_state = "BLINK_2"
-                    self.blink_start_time = current_time
-                elif (current_time - self.blink_end_time) > self.double_blink_window:
+                gap = current_time - self.blink_end_time
+                if gap > self.double_blink_window:
                     self.blink_state = "IDLE"
+                elif is_blinking:
+                    if gap < self.min_inter_blink_gap:
+                        # Re-closed too quickly (mid-blink flutter); treat as single closure
+                        self.blink_state = "IDLE"
+                        self._wait_for_open = True
+                    else:
+                        self.blink_state = "BLINK_2"
+                        self.blink_start_time = current_time
 
             elif self.blink_state == "BLINK_2":
-                if not is_blinking:
+                if is_blinking:
+                    if (current_time - self.blink_start_time) > self.max_blink_duration:
+                        self.blink_state = "IDLE"
+                        self._wait_for_open = True
+                else:
                     duration = current_time - self.blink_start_time
-                    if self.min_blink_duration < duration < self.max_blink_duration:
-                        if self.click_cooldown == 0:
-                            try:
-                                pyautogui.click()
-                                self.last_message = "✅ DOUBLE BLINK CLICK!"
-                                self.last_message_color = (0, 255, 0)
-                                self.last_message_frames = 30
-                                print("✅ Double Blink -> CLICK!")
-                                self.click_cooldown = 30
-                            except Exception as e:
-                                print(f"Click error: {e}")
+                    if (
+                        self.min_blink_duration <= duration <= self.max_blink_duration
+                        and (current_time - self._last_click_time) >= self.click_cooldown_sec
+                    ):
+                        try:
+                            pyautogui.click()
+                            self._last_click_time = current_time
+                            self.last_message = "✅ DOUBLE BLINK CLICK!"
+                            self.last_message_color = (0, 255, 0)
+                            self.last_message_frames = 30
+                            print("✅ Double Blink -> CLICK!")
+                        except Exception as e:
+                            print(f"Click error: {e}")
                     self.blink_state = "IDLE"
+                    self._wait_for_open = False
 
             # Draw debug overlay
             status_color = (100, 100, 100)
@@ -167,7 +267,12 @@ class EyeTrackingMouse:
                 status_color = (0, 0, 255)
 
             cv2.circle(frame, (30, 30), 10, status_color, -1)
-            cv2.putText(frame, f"Eye: {self.blink_state}", (50, 40),
+            metric_lbl = (
+                f"EAR:{self._last_metric:.2f}<{self._last_close_thr:.2f}"
+                if self._using_ear
+                else f"R:{self._last_metric:.3f}<{self._last_close_thr:.3f}"
+            )
+            cv2.putText(frame, f"Eye: {self.blink_state} ({metric_lbl})", (50, 36),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.5, status_color, 1)
 
             if self.last_message_frames > 0:
@@ -175,6 +280,9 @@ class EyeTrackingMouse:
                             cv2.FONT_HERSHEY_SIMPLEX, 1.0, self.last_message_color, 3)
                 self.last_message_frames -= 1
         else:
+            self._eyes_closed = False
+            self.blink_state = "IDLE"
+            self._wait_for_open = False
             cv2.putText(frame, "No face (eye)", (10, 40),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 1)
 
@@ -182,6 +290,7 @@ class EyeTrackingMouse:
 
     def run_modular(self, cap, stop_flag):
         """Standalone eye tracking loop (eye-only mode)."""
+        self.reset_blink_state()
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
         
@@ -193,22 +302,25 @@ class EyeTrackingMouse:
         cv2.moveWindow('Eye Tracking - Q to Quit', 100, 100)
         cv2.resizeWindow('Eye Tracking - Q to Quit', 640, 480)
         
-        while cap.isOpened() and not stop_flag.is_set():
-            success, frame = cap.read()
-            if not success:
-                break
-            
-            frame = cv2.flip(frame, 1)
-            frame = self.process_frame(frame)  # ← uses shared method
-            
-            cv2.imshow('Eye Tracking - Q to Quit', frame)
-            
-            key = cv2.waitKey(1) & 0xFF
-            if key == ord('q'):
-                break
-            elif key == ord('c'):
-                self.x_coords.clear()
-                self.y_coords.clear()
-                print("Calibration reset")
-        
-        cv2.destroyAllWindows()
+        try:
+            while cap.isOpened() and not stop_flag.is_set():
+                success, frame = cap.read()
+                if not success:
+                    break
+                
+                frame = cv2.flip(frame, 1)
+                frame = self.process_frame(frame)  # ← uses shared method
+                
+                cv2.imshow('Eye Tracking - Q to Quit', frame)
+                
+                key = cv2.waitKey(1) & 0xFF
+                if key == ord('q'):
+                    break
+                elif key == ord('c'):
+                    self.x_coords.clear()
+                    self.y_coords.clear()
+                    self._last_cursor_x = None
+                    self._last_cursor_y = None
+                    print("Calibration reset")
+        finally:
+            cv2.destroyAllWindows()

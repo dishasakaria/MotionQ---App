@@ -3,19 +3,36 @@ mainController.py — Face Control System main entry point.
 
 Modes (activate by voice):
   'eye'      (0) → Eye tracking + double blink to click
-  'smile'    (1) → Eye tracking + smile to switch tabs
-  'head'     (2) → Head tilt to scroll
+  'smile'    (1) → Eye tracking + smile to right-click
+  'head'     (2) → Head tilt to scroll + eye tracking
   'voice'    (3) → Full voice command controller
   'keyboard' (4) → Floating on-screen keyboard + eye tracking
 
 Controls: Q = stop current mode | Ctrl+C = exit
 """
+import os
+import sys
 
+for _stream in (sys.stdout, sys.stderr):
+    if _stream is not None and hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+import contextlib
 import threading
 import time
+import traceback
 import cv2
 import json
-import pyaudio
+
+try:
+    import pyaudio
+    PYAUDIO_AVAILABLE = True
+except ImportError:
+    pyaudio = None
+    PYAUDIO_AVAILABLE = False
 
 from eyefeature          import EyeTrackingMouse
 from smile               import run_smile_control
@@ -23,8 +40,16 @@ from head                import run_head_control
 from calibration_manager import CalibrationManager
 from voice_commands      import VoiceCommandController
 from virtual_keyboard    import run_keyboard_mode   # ← NEW
+from vosk_backend        import (
+    SD_AVAILABLE,
+    StrictListener,
+    get_cached_vosk_model,
+    resolve_resource_path,
+    validate_vosk_model,
+)
 
 voice_mode_active = threading.Event()
+voice_mic_released = threading.Event()
 
 # ── Speech recognition imports ────────────────────────────────────────────────
 
@@ -65,73 +90,190 @@ MODE_NAMES = {
 # Voice recognition listeners (for switching modes)
 # ══════════════════════════════════════════════════════════════════════════════
 
-def listen_with_vosk():
-    print("\n⏳ Loading Vosk model (OFFLINE)...")
-    try:
-        model = Model("model")
-    except Exception as e:
-        print(f"❌ Vosk model error: {e}")
-        return None
 
-    rec = KaldiRecognizer(model, 16000)
-    rec.SetWords(True)
+def _listen_with_pyaudio_vosk(confidence_threshold: float = 0.70):
+    """Fallback offline mode listener using PyAudio + model/ when sounddevice is unavailable."""
+    if not PYAUDIO_AVAILABLE:
+        raise RuntimeError("Neither sounddevice nor PyAudio is available.")
 
-    # Grammar includes all mode keywords
+    model = get_cached_vosk_model("model", allow_download=False)
+    if model is None:
+        model_path = resolve_resource_path("model")
+        valid, err_msg = validate_vosk_model(model_path)
+        if not valid:
+            raise RuntimeError(err_msg)
+        model = Model(model_path)
+
     grammar = '["eye", "smile", "head", "voice", "keyboard", "[unk]"]'
-    rec.SetGrammar(grammar)
 
-    p = pyaudio.PyAudio()
-    try:
-        stream = p.open(
-            format=pyaudio.paInt16,
-            channels=1,
-            rate=16000,
-            input=True,
-            frames_per_buffer=8000,
-        )
-        stream.start_stream()
-    except Exception as e:
-        print(f"❌ Microphone error: {e}")
-        return None
+    def make_recognizer():
+        rec = KaldiRecognizer(model, 16000)
+        rec.SetWords(True)
+        rec.SetGrammar(grammar)
+        return rec
 
-    print("✅ Vosk Voice System Ready (OFFLINE)")
-    print("🔊 Listening... (Say commands CLEARLY)\n")
+    def open_mic():
+        audio = pyaudio.PyAudio()
+        try:
+            stream = audio.open(
+                format=pyaudio.paInt16,
+                channels=1,
+                rate=16000,
+                input=True,
+                frames_per_buffer=800
+            )
+            stream.start_stream()
+            return audio, stream
+        except Exception:
+            audio.terminate()
+            raise
+
+    def close_mic(audio, stream):
+        if stream is not None:
+            try:
+                if stream.is_active():
+                    stream.stop_stream()
+            except Exception:
+                pass
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+        if audio is not None:
+            try:
+                audio.terminate()
+            except Exception:
+                pass
+
+    p, stream = open_mic()
+    rec = make_recognizer()
+    print("✅ Vosk Voice System Ready (OFFLINE, PyAudio fallback)")
+    print("🔊 Listening for mode commands...\n")
 
     last_command_time = 0
     cooldown = 2.5
+    consecutive_errors = 0
 
-    while True:
-        try:
+    try:
+        while True:
             if voice_mode_active.is_set():
-                stream.read(8000, exception_on_overflow=False)  # drain
-                time.sleep(0.1)
+                close_mic(p, stream)
+                p, stream = None, None
+                voice_mic_released.set()
+                while voice_mode_active.is_set():
+                    time.sleep(0.05)
+                voice_mic_released.clear()
+                while not voice_mode_active.is_set():
+                    try:
+                        p, stream = open_mic()
+                        consecutive_errors = 0
+                        break
+                    except Exception as e:
+                        print(f"⚠️ Waiting for microphone: {e}")
+                        time.sleep(1)
+                rec = make_recognizer()
                 continue
 
-            data = stream.read(8000, exception_on_overflow=False)
+            try:
+                data = stream.read(800, exception_on_overflow=False)
+                consecutive_errors = 0
+            except Exception as e:
+                consecutive_errors += 1
+                print(f"⚠️ Microphone read error: {e}")
+                if consecutive_errors >= 5:
+                    traceback.print_exc()
+                    close_mic(p, stream)
+                    p, stream = None, None
+                    time.sleep(0.5)
+                    p, stream = open_mic()
+                    rec = make_recognizer()
+                    consecutive_errors = 0
+                else:
+                    time.sleep(0.1)
+                continue
+
+            if voice_mode_active.is_set():
+                continue
+
             if rec.AcceptWaveform(data):
                 result = json.loads(rec.Result())
-                text   = result.get('text', '').lower().strip()
-
-                if not text or time.time() - last_command_time < cooldown:
+                text = " ".join(result.get("text", "").lower().split())
+                if hasattr(rec, "Reset"):
+                    rec.Reset()
+                if not text:
                     continue
 
-                detected = None
-                if text in VALID_COMMANDS:
-                    detected = text
-                else:
-                    for word in text.split():
-                        if word in VALID_COMMANDS:
-                            detected = word
+                words = text.split()
+                word_results = result.get("result", [])
+                if len(words) != 1 or text == "[unk]" or text not in VALID_COMMANDS:
+                    print(f"🚫 Rejected mode (not exact single command): {text!r}")
+                    continue
+
+                if word_results:
+                    if len(word_results) != 1 or word_results[0].get("word", "").lower() != text:
+                        print(f"🚫 Rejected mode (token mismatch): {text!r}")
+                        continue
+                    if "conf" in word_results[0]:
+                        conf = float(word_results[0]["conf"])
+                        if conf < confidence_threshold:
+                            print(f"🚫 Rejected mode '{text}' (conf={conf:.2f} < {confidence_threshold:.2f})")
+                            continue
+
+                if time.time() - last_command_time < cooldown:
+                    continue
+
+                mode_idx = VALID_COMMANDS[text]
+                print(f"✅ COMMAND: {text.upper()}\n")
+                last_command_time = time.time()
+                yield mode_idx
+    finally:
+        close_mic(p, stream)
+
+
+def listen_with_vosk(confidence_threshold: float = 0.70, diagnostics: bool = True):
+    print("\n⏳ Loading Vosk model (OFFLINE)...")
+
+    if SD_AVAILABLE:
+        listener = StrictListener(
+            model_name="model",
+            cooldown=2.5,
+            confidence_threshold=confidence_threshold,
+            diagnostics=diagnostics,
+        )
+        if listener.ready:
+            print("✅ Vosk Voice System Ready (OFFLINE, sounddevice)")
+            print("🔊 Listening for mode commands...\n")
+            first_run = True
+            while True:
+                if voice_mode_active.is_set():
+                    voice_mic_released.set()
+                    while voice_mode_active.is_set():
+                        time.sleep(0.05)
+                    voice_mic_released.clear()
+                    first_run = False
+                    continue
+
+                with contextlib.closing(
+                    listener.listen(stop_event=voice_mode_active, calibrate_first=first_run)
+                ) as mode_gen:
+                    for word in mode_gen:
+                        if voice_mode_active.is_set():
                             break
+                        if word in VALID_COMMANDS:
+                            yield VALID_COMMANDS[word]
+                    first_run = False
+                # If StrictListener exited because voice_mode_active was set, loop to
+                # top to signal voice_mic_released immediately; if it exited cleanly
+                # without voice_mode_active, pause briefly before re-arming.
+                if not voice_mode_active.is_set():
+                    time.sleep(0.05)
+            return
 
-                if detected:
-                    mode_idx = VALID_COMMANDS[detected]
-                    print(f"✅ COMMAND: {detected.upper()}\n")
-                    last_command_time = time.time()
-                    yield mode_idx
+        print("⚠️  StrictListener could not initialize — trying PyAudio Vosk fallback")
 
-        except Exception:
-            continue
+    yield from _listen_with_pyaudio_vosk(confidence_threshold=confidence_threshold)
+
 
 
 def listen_with_google():
@@ -154,76 +296,95 @@ def listen_with_google():
 
     last_command_time = 0
     cooldown = 2.5
+    consecutive_errors = 0
 
-    while True:
-        try:
-            if voice_mode_active.is_set():
-                time.sleep(0.5)
-                continue
-
-            with microphone as source:
-                print("🎤 Ready for mode command...")
-                audio = recognizer.listen(source, timeout=10, phrase_time_limit=3)
-
+    try:
+        while True:
             try:
-                text = recognizer.recognize_google(
-                    audio, language='en-US', show_all=False
-                ).lower().strip()
-
-                if time.time() - last_command_time < cooldown:
-                    remaining = cooldown - (time.time() - last_command_time)
-                    print(f"⏳ Cooldown ({remaining:.1f}s remaining)")
+                if voice_mode_active.is_set():
+                    microphone = None
+                    voice_mic_released.set()
+                    while voice_mode_active.is_set():
+                        time.sleep(0.1)
+                    voice_mic_released.clear()
+                    microphone = sr.Microphone()
                     continue
 
-                print(f"🗣️  Heard: '{text}'")
+                with microphone as source:
+                    print("🎤 Ready for mode command...")
+                    audio = recognizer.listen(source, timeout=2, phrase_time_limit=3)
 
-                detected = None
-                if text in VALID_COMMANDS:
-                    detected = text
-                else:
-                    for word in text.split():
-                        if word in VALID_COMMANDS:
-                            detected = word
-                            break
+                if voice_mode_active.is_set():
+                    continue
 
-                if detected:
-                    mode_idx = VALID_COMMANDS[detected]
-                    print(f"✅ COMMAND: {detected.upper()}\n")
-                    last_command_time = time.time()
-                    yield mode_idx
-                else:
-                    print("❓ Not a mode command — ignored\n")
+                try:
+                    text = " ".join(
+                        recognizer.recognize_google(
+                            audio, language='en-US', show_all=False
+                        ).lower().split()
+                    )
+                    consecutive_errors = 0
 
-            except sr.UnknownValueError:
+                    if time.time() - last_command_time < cooldown:
+                        remaining = cooldown - (time.time() - last_command_time)
+                        print(f"⏳ Cooldown ({remaining:.1f}s remaining)")
+                        continue
+
+                    print(f"🗣️  Heard: '{text}'")
+
+                    # Strict exact single-command match (reject multi-word sentences)
+                    if text in VALID_COMMANDS:
+                        mode_idx = VALID_COMMANDS[text]
+                        print(f"✅ COMMAND: {text.upper()}\n")
+                        last_command_time = time.time()
+                        yield mode_idx
+                    else:
+                        print("❓ Not an exact mode command — ignored\n")
+
+                except sr.UnknownValueError:
+                    consecutive_errors = 0
+                    continue
+                except sr.RequestError as e:
+                    print(f"❌ Google API error: {e}")
+                    time.sleep(2)
+                    continue
+
+            except sr.WaitTimeoutError:
+                consecutive_errors = 0
                 continue
-            except sr.RequestError as e:
-                print(f"❌ Google API error: {e}")
-                time.sleep(2)
+            except Exception as e:
+                consecutive_errors += 1
+                print(f"⚠️ Google listener error: {e}")
+                if consecutive_errors >= 5:
+                    traceback.print_exc()
+                    raise
+                time.sleep(0.2)
                 continue
-
-        except sr.WaitTimeoutError:
-            continue
-        except Exception:
-            continue
+    finally:
+        microphone = None
 
 
-def listen_for_commands():
+def listen_for_commands(allow_online_fallback: bool = False):
     print("\n🎤 Initializing Voice Recognition System...")
     print("⚠️  IMPORTANT: Wait 2.5 seconds between commands")
 
     if VOSK_AVAILABLE:
         print("📡 Attempting OFFLINE recognition (Vosk)...")
-        vosk_gen = listen_with_vosk()
-        if vosk_gen is not None:
-            yield from vosk_gen
+        try:
+            yield from listen_with_vosk()
             return
-        print("❌ Vosk failed to initialise")
+        except Exception as e:
+            print(f"❌ Vosk failed: {e}")
+            traceback.print_exc()
 
-    if SPEECH_REC_AVAILABLE:
-        print("📡 Falling back to ONLINE recognition (Google)...")
+    if allow_online_fallback and SPEECH_REC_AVAILABLE:
+        print("📡 Falling back to optional ONLINE recognition (Google)...")
         time.sleep(1)
         yield from listen_with_google()
         return
+
+    if SPEECH_REC_AVAILABLE and not allow_online_fallback:
+        print("ℹ️  Online Google fallback is disabled (offline-first default).")
 
     print("\n" + "=" * 60)
     print("❌ NO VOICE RECOGNITION AVAILABLE")
@@ -256,22 +417,41 @@ def run_feature(mode: int, cap, stop_flag: threading.Event,
         run_smile_control(cap, stop_flag, calibration_manager, eye_tracker=eye_tracker)
 
     elif mode == 2:
-        # Head tilt scrolling
-        run_head_control(cap, stop_flag, calibration_manager)
+        # Head tilt scrolling + eye tracking simultaneously (shared camera loop)
+        run_head_control(cap, stop_flag, calibration_manager, eye_tracker=eye_tracker)
 
+    
     elif mode == 3:
-        # Full voice command controller
-        voice_mode_active.set()
-        vc = VoiceCommandController(cap=cap)
-        result = vc.run(stop_flag)
-        voice_mode_active.clear()
+        result = None
 
-        # If the user asked to open the keyboard from within voice mode,
-        # switch to keyboard mode immediately
+        if not voice_mode_active.is_set():
+            voice_mic_released.clear()
+            voice_mode_active.set()
+
+        try:
+            # Wait until main listener releases the microphone
+            if not voice_mic_released.wait(timeout=5):
+                raise RuntimeError(
+                    "Main listener did not release microphone."
+                )
+
+            vc = VoiceCommandController(cap=cap)
+            result = vc.run(stop_flag)
+
+        except Exception as e:
+            print(f"❌ Voice mode error: {e}")
+            traceback.print_exc()
+
+        finally:
+            voice_mode_active.clear()
+
         if result == 'KEYBOARD':
             print("\n🔀 Voice → Keyboard mode\n")
             stop_flag.clear()
-            run_keyboard_mode(cap, stop_flag, eye_tracker=eye_tracker)
+            run_keyboard_mode(
+                cap, stop_flag, eye_tracker=eye_tracker
+            )
+
 
     elif mode == 4:
         # Virtual keyboard + eye tracking (for hands-free key clicking)
@@ -459,8 +639,8 @@ if __name__ == "__main__":
     print("=" * 60)
     print("\n📋 Features:")
     print("   • 'EYE'      → Eye tracking + double blink to click")
-    print("   • 'SMILE'    → Smile to switch tabs  +  eye tracking")
-    print("   • 'HEAD'     → Head tilt to scroll")
+    print("   • 'SMILE'    → Smile to right-click  +  eye tracking")
+    print("   • 'HEAD'     → Head tilt to scroll + eye tracking")
     print("   • 'VOICE'    → Full voice command controller")
     print("   • 'KEYBOARD' → Floating on-screen keyboard + eye tracking")
     print("\nControls: Q = Stop current mode | Ctrl+C = Exit")
@@ -469,7 +649,7 @@ if __name__ == "__main__":
     cap = cv2.VideoCapture(0)
     if not cap.isOpened():
         print("❌ Cannot open webcam!")
-        exit()
+        sys.exit(1)
 
     cap.set(cv2.CAP_PROP_FRAME_WIDTH,  640)
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
@@ -490,7 +670,12 @@ if __name__ == "__main__":
             if new_mode is None:
                 continue
 
-            if current_mode == new_mode:
+            if (
+                thread is not None
+                and thread.is_alive()
+                and current_mode == new_mode
+                and (new_mode != 3 or voice_mode_active.is_set())
+            ):
                 print("ℹ️  Already running this mode. Press Q to stop first.")
                 continue
 
@@ -504,13 +689,22 @@ if __name__ == "__main__":
             # Start new mode
             current_mode = new_mode
             stop_flag    = threading.Event()
+            if current_mode == 3:
+                voice_mic_released.clear()
+                voice_mode_active.set()
+
             thread = threading.Thread(
                 target=run_feature,
                 args=(current_mode, cap, stop_flag,
                       calibration_manager, eye_tracker),
             )
             thread.daemon = True
-            thread.start()
+            try:
+                thread.start()
+            except Exception:
+                if current_mode == 3:
+                    voice_mode_active.clear()
+                raise
             time.sleep(0.3)
 
     except KeyboardInterrupt:

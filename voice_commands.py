@@ -14,8 +14,10 @@ New in this version:
   • Clipboard management        ("clear clipboard")
 """
 
+import contextlib
 import time
 import threading
+import traceback
 import webbrowser
 import subprocess
 import os
@@ -54,10 +56,40 @@ except ImportError:
 
 ROBUST_VOSK_AVAILABLE = False
 try:
-    from vosk_backend import RobustVoskListener
+    from vosk_backend import (
+        CLOSED_COMPOUND_HEADS,
+        RobustVoskListener,
+        get_cached_vosk_model,
+        is_incomplete_command,
+        is_independent_command,
+        is_valid_compound_completion,
+        normalize_command_text,
+        resolve_resource_path,
+        validate_vosk_model,
+    )
     ROBUST_VOSK_AVAILABLE = True
-except ImportError:
-    print("⚠️  vosk_backend.py not found")
+except ImportError as e:
+    print(f"⚠️  vosk_backend.py not available ({e}) — falling back to old recogniser")
+    CLOSED_COMPOUND_HEADS = {}
+    get_cached_vosk_model = None
+    resolve_resource_path = None
+    validate_vosk_model = None
+
+    def normalize_command_text(text: str) -> str:
+        return " ".join((text or "").lower().split())
+
+    def is_incomplete_command(text: str) -> bool:
+        return normalize_command_text(text) in {
+            "stop", "exit", "quit", "face", "back", "back to",
+            "open", "search", "search for", "youtube", "type", "write",
+            "switch to", "focus", "go to tab", "go to window", "click on",
+        }
+
+    def is_independent_command(text: str) -> bool:
+        return bool(normalize_command_text(text)) and not is_incomplete_command(text)
+
+    def is_valid_compound_completion(prefix: str, candidate: str) -> bool:
+        return True
 
     
 # OCR for smart-click and screen reader
@@ -84,15 +116,6 @@ try:
     PYGETWINDOW_AVAILABLE = True
 except ImportError:
     PYGETWINDOW_AVAILABLE = False
-
-
-
-ROBUST_VOSK_AVAILABLE = False
-try:
-    from vosk_backend import RobustVoskListener
-    ROBUST_VOSK_AVAILABLE = True
-except ImportError:
-    print("⚠️  vosk_backend.py not found — falling back to old recogniser")
 
 
 # ── Contacts ────────────────────────────────────────────────────────────────────
@@ -213,13 +236,21 @@ _load_macros()
 
 
 class VoiceCommandController:
-    def __init__(self, cap=None):
+    def __init__(self, cap=None, allow_online_fallback: bool = False, diagnostics: bool = True):
         self.cap = cap
         self.running = False
         self.dictate_mode = False
+        self.allow_online_fallback = bool(allow_online_fallback)
+        self.diagnostics = bool(diagnostics)
 
         self._tts_lock   = threading.Lock()
         self._is_speaking = False
+        self._tts_end_time = 0.0
+        self._tts_guard_sec = 0.35
+        self._active_listener = None
+        self._pending_command: str | None = None
+        self._pending_deadline: float = 0.0
+        self._pending_timeout_sec: float = 2.5
 
         self._timer_thread = None
         self._is_windows = os.name == 'nt'
@@ -240,24 +271,50 @@ class VoiceCommandController:
     # TTS
     # ══════════════════════════════════════════════════════════════════════
 
+    def is_mic_suppressed(self) -> bool:
+        """True while TTS is speaking or within the short post-TTS echo window."""
+        return self._is_speaking or (
+            (time.monotonic() - self._tts_end_time) < self._tts_guard_sec
+        )
+
     def speak(self, text: str):
         print(f"🔊 {text}")
         if not TTS_AVAILABLE:
             return
 
         def _speak():
-            self._is_speaking = True
             with self._tts_lock:
+                self._is_speaking = True
+                com_initialized = False
+                engine = None
                 try:
+                    try:
+                        import pythoncom
+                        pythoncom.CoInitialize()
+                        com_initialized = True
+                    except ImportError:
+                        pass
                     engine = pyttsx3.init()
                     engine.setProperty('rate', 165)
                     engine.setProperty('volume', 0.9)
                     engine.say(text)
                     engine.runAndWait()
-                    engine.stop()
                 except Exception as e:
                     print(f"TTS error: {e}")
-            self._is_speaking = False
+                finally:
+                    if engine is not None:
+                        try:
+                            engine.stop()
+                        except Exception:
+                            pass
+                    if com_initialized:
+                        try:
+                            import pythoncom
+                            pythoncom.CoUninitialize()
+                        except Exception:
+                            pass
+                    self._tts_end_time = time.monotonic()
+                    self._is_speaking = False
 
         threading.Thread(target=_speak, daemon=True).start()
 
@@ -300,38 +357,115 @@ class VoiceCommandController:
                 False  → unrecognised
                 'EXIT' → exit voice mode
         """
-        t = text.lower().strip()
+        t = normalize_command_text(text)
         print(f"🗣️  '{t}'")
+        if not t:
+            return False
+
+        # ── While dictating: exit/dictation triggers run directly; all else types ─
+        if self.dictate_mode:
+            self._pending_command = None
+            if any(k in t for k in ["stop voice", "exit voice", "quit voice",
+                                      "face control", "back to face"]):
+                self.dictate_mode = False
+                self.speak("Switching back to face control.")
+                return 'EXIT'
+            if "stop dictating" in t or "stop dictation" in t or "exit dictation" in t:
+                self.dictate_mode = False
+                print("\n🟢 [DICTATION OFF] Voice commands active.\n")
+                self.speak("Dictation off. Voice commands active.")
+                return True
+            if "dictate" in t or "dictation mode" in t:
+                self.dictate_mode = False
+                print("\n🟢 [DICTATION OFF] Voice commands active.\n")
+                self.speak("Dictation mode off. Voice commands active.")
+                return True
+            print(f"📝 [DICTATION ACTIVE — say 'stop dictation' to exit] Typing: '{t}'")
+            self._type_text(t)
+            return True
+
+        # ── Incomplete command continuation window ─────────────────────────
+        now_mono = time.monotonic()
+        if self._pending_command is not None and now_mono > self._pending_deadline:
+            print(f"⏳ Pending command expired: '{self._pending_command}'")
+            self._pending_command = None
+
+        if self._pending_command is not None:
+            pending = self._pending_command
+            staged = f"{pending} {t}"
+            if pending == "open" and (t in WEBSITE_MAP or t in APP_MAP or t in FOLDER_MAP):
+                self._pending_command = None
+                t = f"open {t}"
+                print(f"🔗 Combined pending command → '{t}'")
+            elif pending in CLOSED_COMPOUND_HEADS and is_valid_compound_completion(pending, staged):
+                self._pending_command = None
+                t = staged
+                print(f"🔗 Combined pending command → '{t}'")
+            elif is_incomplete_command(staged):
+                self._pending_command = staged
+                return True
+            elif is_incomplete_command(t):
+                self._pending_command = t
+                self._pending_deadline = now_mono + self._pending_timeout_sec
+                return True
+            elif is_independent_command(t):
+                self._pending_command = None
+            else:
+                combined = t if t.startswith(pending + " ") else staged
+                if is_incomplete_command(combined):
+                    self._pending_command = combined
+                    return True
+                self._pending_command = None
+                if pending in CLOSED_COMPOUND_HEADS and not is_valid_compound_completion(pending, combined):
+                    print(f"🚫 Ignored incomplete combination: '{combined}'")
+                    return False
+                t = combined
+                print(f"🔗 Combined pending command → '{t}'")
+
+        if is_incomplete_command(t):
+            self._pending_command = t
+            self._pending_deadline = now_mono + self._pending_timeout_sec
+            print(
+                f"⏳ Holding incomplete command: '{t}' "
+                f"(waiting up to {self._pending_timeout_sec:.1f}s for continuation)"
+            )
+            return True
 
         # ── Exit voice mode ────────────────────────────────────────────────
         if any(k in t for k in ["stop voice", "exit voice", "quit voice",
                                   "face control", "back to face"]):
+            self._pending_command = None
+            self.dictate_mode = False
             self.speak("Switching back to face control.")
             return 'EXIT'
 
         # ── Open on-screen keyboard ────────────────────────────────────────
         if "open keyboard" in t or "virtual keyboard" in t or "on screen keyboard" in t:
+            self._pending_command = None
             self.speak("Opening virtual keyboard.")
             return 'KEYBOARD'
 
         # ── Dictation toggle ───────────────────────────────────────────────
-        if "dictate" in t or "dictation mode" in t:
-            self.dictate_mode = not self.dictate_mode
-            state = "on" if self.dictate_mode else "off"
-            self.speak(f"Dictation mode {state}.")
+        if "stop dictating" in t or "stop dictation" in t or "exit dictation" in t:
+            self._pending_command = None
+            self.speak("Dictation is already off.")
             return True
-        if self.dictate_mode:
-            if "stop dictating" in t or "stop dictation" in t:
-                self.dictate_mode = False
-                self.speak("Dictation off.")
-            else:
-                self._type_text(t)
+
+        if "dictate" in t or "dictation mode" in t:
+            self._pending_command = None
+            self.dictate_mode = True
+            print("\n🟡 [DICTATION ON] Speech will be typed. Say 'stop dictation' to return to commands.\n")
+            self.speak("Dictation mode on. Say stop dictation to return to commands.")
             return True
 
         # ── Smart click by text on screen ──────────────────────────────────
-        if t.startswith("click on ") or (t.startswith("click ") and len(t.split()) >= 2
-                                          and t.split()[1] not in ("here",)):
-            target = t.replace("click on ", "").replace("click ", "").strip()
+        if t.startswith("click on ") or (
+            t.startswith("click ") and t != "click on" and len(t.split()) >= 2
+            and t.split()[1] not in ("here",)
+        ):
+            target = (t[9:] if t.startswith("click on ") else t[6:]).strip()
+            if not target:
+                return False
             self._smart_click(target)
             return True
 
@@ -505,16 +639,23 @@ class VoiceCommandController:
                     self.speak(f"Opening {fname}.")
                     return True
 
-        if t.startswith("search ") or t.startswith("search for "):
-            query = t.replace("search for ", "").replace("search ", "").strip()
+        if t.startswith("search for ") or t.startswith("search "):
+            query = (t[11:] if t.startswith("search for ") else t[7:]).strip()
+            if not query:
+                return False
             webbrowser.open(f"https://www.google.com/search?q={query.replace(' ', '+')}")
             self.speak(f"Searching for {query}.")
             return True
 
-        if t.startswith("youtube ") or "search youtube" in t:
-            query = (t.replace("search youtube for ", "")
-                      .replace("search youtube ", "")
-                      .replace("youtube ", "").strip())
+        if t.startswith("youtube ") or t.startswith("search youtube "):
+            if t.startswith("search youtube for "):
+                query = t[19:].strip()
+            elif t.startswith("search youtube "):
+                query = t[15:].strip()
+            else:
+                query = t[8:].strip()
+            if not query:
+                return False
             webbrowser.open(f"https://www.youtube.com/results?search_query={query.replace(' ', '+')}")
             self.speak(f"Searching YouTube for {query}.")
             return True
@@ -607,7 +748,7 @@ class VoiceCommandController:
             if PYAUTOGUI_AVAILABLE:
                 pyautogui.middleClick()
             return True
-        if t.startswith("move mouse"):
+        if t.startswith("move mouse "):
             self._move_mouse(t)
             return True
         if "move mouse center" in t or "mouse center" in t:
@@ -1487,11 +1628,14 @@ class VoiceCommandController:
     # Main recognition loop
     # ══════════════════════════════════════════════════════════════════════
 
-    def run(self, stop_flag):
+    def run(self, stop_flag=None):
         """
         Blocking loop. Exits when stop_flag is set or user says 'stop voice'.
         Returns 'KEYBOARD' if user asked to open the virtual keyboard.
         """
+        if stop_flag is None:
+            stop_flag = threading.Event()
+
         self.running = True
         self.speak(
             "Voice command mode active. Say help for commands, "
@@ -1503,95 +1647,161 @@ class VoiceCommandController:
         print("   Say any command. 'stop voice' to exit.\n")
 
         result = None
-        for text in self._build_recognizer():
-            if stop_flag.is_set():
-                break
-            if not text:
-                continue
-            time.sleep(0.3)
-            cmd_result = self.execute(text)
-            if cmd_result == 'EXIT':
-                break
-            if cmd_result == 'KEYBOARD':
-                result = 'KEYBOARD'
-                break
-            if cmd_result is False:
-                now = time.time()
-                if not hasattr(self, '_last_unrecog') or now - self._last_unrecog > 4:
-                    self.speak("Command not recognised. Say help for options.")
-                    self._last_unrecog = now
+        try:
+            with contextlib.closing(self._build_recognizer(stop_flag)) as recognizer_gen:
+                for text in recognizer_gen:
+                    if stop_flag.is_set():
+                        break
+                    if not text:
+                        continue
+                    if self._active_listener is not None:
+                        self._active_listener.mark_dispatched(f"CMD:{text}")
+                    cmd_result = self.execute(text)
+                    if cmd_result == 'EXIT':
+                        break
+                    if cmd_result == 'KEYBOARD':
+                        result = 'KEYBOARD'
+                        break
+                    if cmd_result is False:
+                        now = time.time()
+                        if not hasattr(self, '_last_unrecog') or now - self._last_unrecog > 4:
+                            self.speak("Command not recognised. Say help for options.")
+                            self._last_unrecog = now
+        except Exception as e:
+            print(f"❌ Voice controller error: {e}")
+            traceback.print_exc()
+        finally:
+            self.running = False
+            self.dictate_mode = False
+            self._pending_command = None
+            self._active_listener = None
+            if self._recording:
+                try:
+                    self._stop_macro()
+                except Exception as e:
+                    print(f"⚠️ Macro cleanup error: {e}")
+            print("⏹️  Voice command mode stopped.\n")
 
-        self.running = False
-        print("⏹️  Voice command mode stopped.\n")
         return result
 
     # ══════════════════════════════════════════════════════════════════════
     # Speech recognition back-ends
     # ══════════════════════════════════════════════════════════════════════
 
-    def _build_recognizer(self):
+    def _build_recognizer(self, stop_flag=None):
         if ROBUST_VOSK_AVAILABLE:
             print("📡 Using Robust Vosk (Indian accent, offline)")
-            listener = RobustVoskListener(cooldown=2.0)
+            listener = RobustVoskListener(
+                cooldown=0.25,
+                is_muted_fn=self.is_mic_suppressed,
+                is_dictating_fn=lambda: self.dictate_mode,
+                diagnostics=self.diagnostics,
+            )
             if listener.ready:
-                for text in listener.listen():
-                    if not self._is_speaking:
-                        yield text
+                self._active_listener = listener
+                with contextlib.closing(listener.listen(stop_event=stop_flag)) as stream_gen:
+                    for text in stream_gen:
+                        if stop_flag is not None and stop_flag.is_set():
+                            break
+                        if not self.is_mic_suppressed():
+                            yield text
                 return
-            print("❌ RobustVoskListener failed — falling back")
-
-        if SPEECH_REC_AVAILABLE:
-            print("📡 Falling back to Google Speech API")
-            yield from self._listen_google()
-            return
+            print("❌ RobustVoskListener failed — falling back to offline Vosk")
 
         if VOSK_AVAILABLE:
-            print("📡 Falling back to free-form Vosk")
-            yield from self._listen_vosk_free()
+            print("📡 Falling back to offline free-form Vosk")
+            with contextlib.closing(self._listen_vosk_free(stop_flag)) as vosk_gen:
+                yield from vosk_gen
             return
 
-        print("❌ No voice recognition available.")
-        while True:
+        if self.allow_online_fallback and SPEECH_REC_AVAILABLE:
+            print("📡 Falling back to optional Google Speech API")
+            with contextlib.closing(self._listen_google(stop_flag)) as google_gen:
+                yield from google_gen
+            return
+
+        if SPEECH_REC_AVAILABLE and not self.allow_online_fallback:
+            print("ℹ️  Offline Vosk unavailable and online Google fallback is disabled.")
+        else:
+            print("❌ No voice recognition available.")
+        while stop_flag is None or not stop_flag.is_set():
             yield None
-            time.sleep(1)
+            time.sleep(0.5)
 
-    def _listen_vosk_free(self):
-        try:
-            model = Model("model")
-        except Exception as e:
-            print(f"❌ Vosk model: {e}")
-            yield from self._listen_google()
+    def _listen_vosk_free(self, stop_flag=None):
+        if stop_flag is not None and stop_flag.is_set():
             return
+
+        model = None
+        if get_cached_vosk_model is not None:
+            model = get_cached_vosk_model("model", allow_download=False)
+        if model is None:
+            if resolve_resource_path is not None:
+                model_path = resolve_resource_path("model")
+            else:
+                import sys
+                base_dir = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+                model_path = os.path.join(base_dir, "model")
+
+            if validate_vosk_model is not None:
+                valid, err = validate_vosk_model(model_path)
+                if not valid:
+                    print(f"❌ {err}")
+                    if self.allow_online_fallback and SPEECH_REC_AVAILABLE:
+                        with contextlib.closing(self._listen_google(stop_flag)) as google_gen:
+                            yield from google_gen
+                    return
+
+            try:
+                model = Model(model_path)
+            except Exception as e:
+                print(f"❌ Vosk model load error ({model_path}): {e}")
+                traceback.print_exc()
+                if self.allow_online_fallback and SPEECH_REC_AVAILABLE:
+                    with contextlib.closing(self._listen_google(stop_flag)) as google_gen:
+                        yield from google_gen
+                return
 
         rec = KaldiRecognizer(model, 16000)
         p = pyaudio.PyAudio()
+        stream = None
         try:
             stream = p.open(format=pyaudio.paInt16, channels=1, rate=16000,
-                            input=True, frames_per_buffer=8000)
+                            input=True, frames_per_buffer=800)
             stream.start_stream()
-        except Exception as e:
-            print(f"❌ Mic: {e}")
-            return
+            print("✅ Vosk (free-form) ready — speak a command")
+            last_yield = 0.0
+            cooldown   = 2.0
+            consecutive_errors = 0
 
-        print("✅ Vosk (free-form) ready — speak a command")
-        last_yield = 0.0
-        cooldown   = 2.5
+            SINGLE_WORD_COMMANDS = {
+                "help", "time", "date", "click", "mute", "unmute",
+                "copy", "paste", "cut", "undo", "redo", "play", "pause",
+                "next", "previous", "refresh", "reload", "bookmark",
+                "screenshot", "battery", "print", "rename",
+                "minimize", "maximize", "dictate",
+            }
 
-        SINGLE_WORD_COMMANDS = {
-            "help", "time", "date", "click", "mute", "unmute",
-            "copy", "paste", "cut", "undo", "redo", "play", "pause",
-            "next", "previous", "refresh", "reload", "bookmark",
-            "screenshot", "battery", "print", "rename",
-            "minimize", "maximize", "dictate",
-        }
-
-        while True:
-            try:
-                if self._is_speaking:
-                    stream.read(8000, exception_on_overflow=False)
+            while stop_flag is None or not stop_flag.is_set():
+                try:
+                    data = stream.read(800, exception_on_overflow=False)
+                    consecutive_errors = 0
+                except Exception as e:
+                    consecutive_errors += 1
+                    print(f"⚠️ Free-form Vosk mic read error: {e}")
+                    if consecutive_errors >= 5:
+                        traceback.print_exc()
+                        break
                     time.sleep(0.1)
                     continue
-                data = stream.read(8000, exception_on_overflow=False)
+
+                if stop_flag is not None and stop_flag.is_set():
+                    break
+                if self.is_mic_suppressed():
+                    if hasattr(rec, "Reset"):
+                        rec.Reset()
+                    continue
+
                 if rec.AcceptWaveform(data):
                     result = json.loads(rec.Result())
                     text   = result.get("text", "").strip()
@@ -1604,30 +1814,66 @@ class VoiceCommandController:
                     if text and valid and now - last_yield > cooldown:
                         last_yield = now
                         yield text
+        except Exception as e:
+            print(f"❌ Free-form Vosk mic error: {e}")
+            traceback.print_exc()
+        finally:
+            if stream is not None:
+                try:
+                    if stream.is_active():
+                        stream.stop_stream()
+                except Exception:
+                    pass
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+            try:
+                p.terminate()
             except Exception:
-                continue
+                pass
 
-    def _listen_google(self):
+    def _listen_google(self, stop_flag=None):
+        if stop_flag is not None and stop_flag.is_set():
+            return
+
         recognizer = sr.Recognizer()
         mic = sr.Microphone()
-        with mic as source:
-            recognizer.adjust_for_ambient_noise(source, duration=2)
-        print("✅ Google Speech ready — speak a command")
-        while True:
-            try:
-                with mic as source:
-                    audio = recognizer.listen(source, timeout=8, phrase_time_limit=6)
-                text = recognizer.recognize_google(
-                    audio, language="en-US"
-                ).lower().strip()
-                if text:
-                    yield text
-            except sr.UnknownValueError:
-                continue
-            except sr.WaitTimeoutError:
-                continue
-            except sr.RequestError as e:
-                print(f"❌ Google API: {e}")
-                time.sleep(2)
-            except Exception:
-                continue
+        try:
+            with mic as source:
+                recognizer.adjust_for_ambient_noise(source, duration=2)
+            print("✅ Google Speech ready — speak a command")
+            consecutive_errors = 0
+            while stop_flag is None or not stop_flag.is_set():
+                try:
+                    with mic as source:
+                        audio = recognizer.listen(source, timeout=2, phrase_time_limit=6)
+                    if stop_flag is not None and stop_flag.is_set():
+                        break
+                    text = recognizer.recognize_google(
+                        audio, language="en-US"
+                    ).lower().strip()
+                    consecutive_errors = 0
+                    if text:
+                        yield text
+                except sr.UnknownValueError:
+                    consecutive_errors = 0
+                    continue
+                except sr.WaitTimeoutError:
+                    consecutive_errors = 0
+                    continue
+                except sr.RequestError as e:
+                    print(f"❌ Google API: {e}")
+                    time.sleep(2)
+                except Exception as e:
+                    consecutive_errors += 1
+                    print(f"⚠️ Google Speech error: {e}")
+                    if consecutive_errors >= 5:
+                        traceback.print_exc()
+                        break
+                    time.sleep(0.2)
+        except Exception as e:
+            print(f"❌ Google Speech mic error: {e}")
+            traceback.print_exc()
+        finally:
+            mic = None

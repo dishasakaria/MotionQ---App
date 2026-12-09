@@ -1,0 +1,110 @@
+# ==============================================================================
+# MotionQ — Collaborator Conda Environment & .gitignore Reference
+# ==============================================================================
+# Quick Start for Collaborators:
+#   1. Clone the repository (default 'model/' & 'model-en-in/' are already tracked):
+#        git clone https://github.com/dishasakaria/MotionQ---App.git
+#        cd MotionQ---App
+#   2. Create and activate the tested Conda environment:
+#        conda env create -f environment.yml
+#        conda activate facecontrol
+#   3. Run MotionQ from source:
+#        python mainController.py
+#   4. (Optional) Build Windows standalone EXE into dist_release/MotionQ/:
+#        python -m PyInstaller --clean --noconfirm --distpath dist_release --workpath build_release MotionQ.spec
+#
+# System Prerequisites:
+#   - Windows 10/11 recommended (Python 3.10.x, webcam + microphone required)
+#   - Optional OCR binary for Smart Click / Screen Reader:
+#       https://github.com/UB-Mannheim/tesseract/wiki
+#   - Note: MotionQ currently uses offline Vosk models and reads no .env secrets.
+#
+# Repository .gitignore Rules (DO NOT force-push ignored artifacts):
+#   Ignored (local / generated / secrets):
+#     - Python caches & envs : __pycache__/, *.py[cod], .env, .env.*, .venv/, venv/
+#     - Build & EXE outputs  : build/, build_release/, dist/, dist_release/ (~816 MB)
+#     - Extra model downloads: model/, model-en-in/ (custom files), vosk-model-*/, *.zip
+#     - Local logs & IDE/OS  : *.log, .vscode/* (except .vscode/settings.json), Thumbs.db
+#   Tracked in Git (shared across collaborators):
+#     - All top-level *.py source files & MotionQ.spec
+#     - Default calibration_data.json, requirements.txt, environment.yml, .gitignore
+#     - Existing tracked Vosk models: model/ and model-en-in/
+#   Important note on legacy folder:
+#     - Leave 'final features/' untouched (older nested repo; not used by EXE or mainController.py).
+# ==============================================================================
+
+name: facecontrol
+channels:
+  - defaults
+  - conda-forge
+dependencies:
+  - python=3.10.20
+  - pip
+  - pip:
+      # Core computer vision & tracking
+      - opencv-python==4.13.0.92
+      - opencv-contrib-python==4.13.0.92
+      - mediapipe==0.10.10
+      - protobuf==3.20.3
+      - numpy==2.2.6
+      - scipy==1.15.3
+      - matplotlib==3.10.8
+      - pillow==12.1.1
+
+      # Offline/online voice recognition & text-to-speech
+      - vosk==0.3.45
+      - sounddevice==0.5.5
+      - PyAudio==0.2.14
+      - SpeechRecognition==3.15.2
+      - pyttsx3==2.99
+      - comtypes==1.5.0; sys_platform == "win32"
+      - pywin32==312; sys_platform == "win32"
+      - pypiwin32==223; sys_platform == "win32"
+
+      # Input automation, OCR & window control
+      - PyAutoGUI==0.9.54
+      - pynput==1.8.2
+      - PyGetWindow==0.0.9
+      - pytesseract==0.3.13
+      - MouseInfo==0.1.3
+      - PyMsgBox==2.0.1
+      - pyperclip==1.11.0
+      - PyRect==0.2.0
+      - PyScreeze==1.0.1
+      - pytweening==1.2.0
+
+      # MediaPipe / Vosk / HTTP transitive runtime libraries
+      - absl-py==2.4.0
+      - attrs==26.1.0
+      - certifi==2026.2.25
+      - cffi==2.0.0
+      - charset-normalizer==3.4.6
+      - colorama==0.4.6
+      - contourpy==1.3.2
+      - cycler==1.12.1
+      - flatbuffers==25.12.19
+      - fonttools==4.62.1
+      - idna==3.11
+      - jax==0.6.2
+      - jaxlib==0.6.2
+      - kiwisolver==1.5.0
+      - ml_dtypes==0.5.4
+      - opt_einsum==3.4.0
+      - packaging==25.0
+      - pycparser==3.0
+      - pyparsing==3.3.2
+      - python-dateutil==2.9.0.post0
+      - requests==2.33.0
+      - six==1.17.0
+      - srt==3.5.3
+      - tqdm==4.67.3
+      - typing_extensions==4.15.0
+      - urllib3==2.6.3
+      - websockets==16.0
+
+      # PyInstaller packaging tools
+      - pyinstaller==6.22.3
+      - pyinstaller-hooks-contrib==2026.10
+      - pefile==2024.8.26
+      - altgraph==0.17.5
+      - pywin32-ctypes==0.2.3
