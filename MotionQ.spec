@@ -340,11 +340,29 @@ if os.path.isfile(WAKE_SCRIPT):
         codesign_identity=None,
         entitlements_file=None,
     )
+    wake_debug_exe = EXE(
+        wake_pyz,
+        wake_a.scripts,
+        [],
+        exclude_binaries=True,
+        name="MotionQ_Wake_Debug",
+        debug=False,
+        bootloader_ignore_signals=False,
+        strip=False,
+        upx=False,
+        console=True,   # Console-visible diagnostic wake build.
+        disable_windowed_traceback=False,
+        argv_emulation=False,
+        target_arch=None,
+        codesign_identity=None,
+        entitlements_file=None,
+    )
     coll = COLLECT(
         exe,
         a.binaries,
         a.datas,
         wake_exe,
+        wake_debug_exe,
         wake_a.binaries,
         wake_a.datas,
         strip=False,
