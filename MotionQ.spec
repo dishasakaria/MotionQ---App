@@ -75,7 +75,7 @@ for folder in ("voice", "actions"):
     if os.path.isdir(source):
         datas.append((source, folder))
 
-for filename in ("calibration_data.json", "calibration_data"):
+for filename in ("calibration_data.json", "calibration_data", ".env.example"):
     source = os.path.join(ROOT, filename)
     if os.path.isfile(source):
         datas.append((source, "."))
@@ -109,6 +109,9 @@ hiddenimports = [
     "comtypes",
     "comtypes.client",
     "comtypes.gen.SpeechLib",
+    "comtypes.gen.UIAutomationClient",
+    "requests",
+    "wave",
     "pythoncom",
     "pywintypes",
     "tkinter",
@@ -294,12 +297,68 @@ exe = EXE(
     entitlements_file=None,
 )
 
-coll = COLLECT(
-    exe,
-    a.binaries,
-    a.datas,
-    strip=False,
-    upx=False,
-    upx_exclude=[],
-    name="MotionQ",
-)
+WAKE_SCRIPT = os.path.join(ROOT, "wake_service.py")
+if os.path.isfile(WAKE_SCRIPT):
+    wake_hidden = [
+        "vosk",
+        "sounddevice",
+        "_sounddevice",
+        "_sounddevice_data",
+        "_cffi_backend",
+        "numpy",
+        "vosk_backend",
+        "motionq_config",
+    ]
+    wake_a = Analysis(
+        [WAKE_SCRIPT],
+        pathex=[ROOT],
+        binaries=binaries,
+        datas=[],
+        hiddenimports=wake_hidden,
+        hookspath=[],
+        hooksconfig={},
+        runtime_hooks=[],
+        excludes=["cv2", "mediapipe", "matplotlib", "scipy"],
+        noarchive=False,
+        optimize=0,
+    )
+    wake_pyz = PYZ(wake_a.pure)
+    wake_exe = EXE(
+        wake_pyz,
+        wake_a.scripts,
+        [],
+        exclude_binaries=True,
+        name="MotionQ_Wake",
+        debug=False,
+        bootloader_ignore_signals=False,
+        strip=False,
+        upx=False,
+        console=False,  # Runs silently on Windows startup with system tray icon.
+        disable_windowed_traceback=False,
+        argv_emulation=False,
+        target_arch=None,
+        codesign_identity=None,
+        entitlements_file=None,
+    )
+    coll = COLLECT(
+        exe,
+        a.binaries,
+        a.datas,
+        wake_exe,
+        wake_a.binaries,
+        wake_a.datas,
+        strip=False,
+        upx=False,
+        upx_exclude=[],
+        name="MotionQ",
+    )
+else:
+    coll = COLLECT(
+        exe,
+        a.binaries,
+        a.datas,
+        strip=False,
+        upx=False,
+        upx_exclude=[],
+        name="MotionQ",
+    )

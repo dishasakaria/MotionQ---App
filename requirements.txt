@@ -12,6 +12,7 @@ sounddevice>=0.5.0               # Primary audio stream backend (Vosk listeners)
 pyaudio>=0.2.13
 SpeechRecognition>=3.10.0        # Optional Google Web Speech API fallback
 vosk>=0.3.45                     # Offline speech recognition (model/ & model-en-in/)
+requests>=2.31.0                 # Groq Whisper & Wispr-Flow HTTPS client
 pyttsx3>=2.90                    # Text-to-speech feedback
 comtypes>=1.4.0; sys_platform == "win32"   # Windows SAPI5 speech driver for pyttsx3
 pywin32>=306; sys_platform == "win32"      # Windows COM / window management support

@@ -48,8 +48,15 @@ from vosk_backend        import (
     validate_vosk_model,
 )
 
+try:
+    from motionq_config import load_motionq_env
+    load_motionq_env()
+except ImportError:
+    pass
+
 voice_mode_active = threading.Event()
 voice_mic_released = threading.Event()
+app_shutdown_requested = threading.Event()
 
 # ── Speech recognition imports ────────────────────────────────────────────────
 
@@ -75,6 +82,17 @@ VALID_COMMANDS = {
     'head':     2,
     'voice':    3,
     'keyboard': 4,   # ← NEW
+}
+
+STOP_MOTIONQ_SIGNAL = -1
+
+STOP_MOTIONQ_PHRASES = {
+    'stop motion q':    'STOP_MOTIONQ',
+    'stop motion cue':  'STOP_MOTIONQ',
+    'exit motion q':    'STOP_MOTIONQ',
+    'exit motion cue':  'STOP_MOTIONQ',
+    'quit motion q':    'STOP_MOTIONQ',
+    'quit motion cue':  'STOP_MOTIONQ',
 }
 
 MODE_NAMES = {
@@ -240,17 +258,21 @@ def listen_with_vosk(confidence_threshold: float = 0.70, diagnostics: bool = Tru
             cooldown=2.5,
             confidence_threshold=confidence_threshold,
             diagnostics=diagnostics,
+            exact_phrases=STOP_MOTIONQ_PHRASES,
         )
         if listener.ready:
             print("✅ Vosk Voice System Ready (OFFLINE, sounddevice)")
-            print("🔊 Listening for mode commands...\n")
+            print("🔊 Listening for mode commands (or say 'stop motionq')...\n")
             first_run = True
-            while True:
+            while not app_shutdown_requested.is_set():
                 if voice_mode_active.is_set():
                     voice_mic_released.set()
-                    while voice_mode_active.is_set():
+                    while voice_mode_active.is_set() and not app_shutdown_requested.is_set():
                         time.sleep(0.05)
                     voice_mic_released.clear()
+                    if app_shutdown_requested.is_set():
+                        yield STOP_MOTIONQ_SIGNAL
+                        break
                     first_run = False
                     continue
 
@@ -258,11 +280,21 @@ def listen_with_vosk(confidence_threshold: float = 0.70, diagnostics: bool = Tru
                     listener.listen(stop_event=voice_mode_active, calibrate_first=first_run)
                 ) as mode_gen:
                     for word in mode_gen:
+                        if app_shutdown_requested.is_set():
+                            yield STOP_MOTIONQ_SIGNAL
+                            return
                         if voice_mode_active.is_set():
                             break
+                        if word == "STOP_MOTIONQ":
+                            app_shutdown_requested.set()
+                            yield STOP_MOTIONQ_SIGNAL
+                            return
                         if word in VALID_COMMANDS:
                             yield VALID_COMMANDS[word]
                     first_run = False
+                if app_shutdown_requested.is_set():
+                    yield STOP_MOTIONQ_SIGNAL
+                    break
                 # If StrictListener exited because voice_mode_active was set, loop to
                 # top to signal voice_mic_released immediately; if it exited cleanly
                 # without voice_mode_active, pause briefly before re-arming.
@@ -444,6 +476,11 @@ def run_feature(mode: int, cap, stop_flag: threading.Event,
 
         finally:
             voice_mode_active.clear()
+
+        if result == 'STOP_MOTIONQ':
+            print("\n🛑 'stop motionq' requested — shutting down MotionQ...\n")
+            app_shutdown_requested.set()
+            return
 
         if result == 'KEYBOARD':
             print("\n🔀 Voice → Keyboard mode\n")
@@ -667,6 +704,15 @@ if __name__ == "__main__":
 
     try:
         for new_mode in listen_for_commands():
+            if new_mode == STOP_MOTIONQ_SIGNAL or app_shutdown_requested.is_set():
+                print("\n🛑 Stopping MotionQ on voice request...")
+                app_shutdown_requested.set()
+                if stop_flag is not None:
+                    stop_flag.set()
+                if thread is not None and thread.is_alive():
+                    thread.join(timeout=3)
+                break
+
             if new_mode is None:
                 continue
 

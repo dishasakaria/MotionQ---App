@@ -91,6 +91,49 @@ except ImportError as e:
     def is_valid_compound_completion(prefix: str, candidate: str) -> bool:
         return True
 
+
+WISPR_VOICE_AVAILABLE = False
+try:
+    from wispr_voice import (
+        WisprGroqListener,
+        _deterministic_cleanup,
+        is_stop_motionq_phrase,
+        normalize_conversational_command,
+        resolve_natural_intent_ai,
+    )
+    WISPR_VOICE_AVAILABLE = True
+except ImportError:
+    WisprGroqListener = None
+
+    def is_stop_motionq_phrase(text: str) -> bool:
+        return normalize_command_text(text) in {
+            "stop motionq", "stop motion q", "stop motion cue",
+            "exit motionq", "quit motionq", "close motionq",
+        }
+
+    def normalize_conversational_command(text: str) -> str:
+        return normalize_command_text(text)
+
+    def _deterministic_cleanup(text: str) -> str:
+        return text.strip()
+
+    def resolve_natural_intent_ai(*args, **kwargs):
+        return []
+
+
+WIN_AUTO_AVAILABLE = False
+try:
+    from windows_automation import (
+        ScreenOverlayManager,
+        WindowsAppLauncher,
+        WindowsUIController,
+    )
+    WIN_AUTO_AVAILABLE = True
+except ImportError:
+    ScreenOverlayManager = None
+    WindowsAppLauncher = None
+    WindowsUIController = None
+
     
 # OCR for smart-click and screen reader
 try:
@@ -267,6 +310,12 @@ class VoiceCommandController:
         # pynput keyboard controller for macro playback
         self._kb_ctrl = KbController() if PYNPUT_AVAILABLE else None
 
+        # Universal Windows launcher, native UIAutomation clicking & overlay HUD
+        self._app_launcher = WindowsAppLauncher() if WIN_AUTO_AVAILABLE else None
+        self._ui_ctrl = WindowsUIController() if WIN_AUTO_AVAILABLE else None
+        self._overlay = ScreenOverlayManager() if WIN_AUTO_AVAILABLE else None
+        self._ai_resolving = False
+
     # ══════════════════════════════════════════════════════════════════════
     # TTS
     # ══════════════════════════════════════════════════════════════════════
@@ -342,47 +391,74 @@ class VoiceCommandController:
             pyautogui.hotkey(*keys)
 
     def _type_text(self, text: str):
+        if not text:
+            return
         if PYAUTOGUI_AVAILABLE:
-            pyautogui.typewrite(text, interval=0.04)
+            lines = text.split("\n")
+            for idx, line in enumerate(lines):
+                if line:
+                    if line.isascii():
+                        pyautogui.typewrite(line, interval=0.02)
+                    else:
+                        try:
+                            import pyperclip
+                            pyperclip.copy(line)
+                            pyautogui.hotkey("ctrl", "v")
+                        except Exception:
+                            ascii_line = line.encode("ascii", "ignore").decode("ascii")
+                            if ascii_line:
+                                pyautogui.typewrite(ascii_line, interval=0.02)
+                if idx < len(lines) - 1:
+                    pyautogui.press("enter")
         self.speak(f"Typed: {text}")
 
     # ══════════════════════════════════════════════════════════════════════
     # Main command dispatcher
     # ══════════════════════════════════════════════════════════════════════
 
-    def execute(self, text: str):
+    def execute(self, text: str, allow_ai: bool = True):
         """
         Dispatch a voice command.
-        Returns True   → handled
-                False  → unrecognised
-                'EXIT' → exit voice mode
+        Returns True           → handled
+                False          → unrecognised
+                'EXIT'         → exit voice mode
+                'STOP_MOTIONQ' → exit full MotionQ application
+                'KEYBOARD'     → switch to virtual keyboard
         """
-        t = normalize_command_text(text)
-        print(f"🗣️  '{t}'")
-        if not t:
-            return False
-
-        # ── While dictating: exit/dictation triggers run directly; all else types ─
-        if self.dictate_mode:
+        raw_input = (text or "").strip()
+        if is_stop_motionq_phrase(raw_input):
             self._pending_command = None
-            if any(k in t for k in ["stop voice", "exit voice", "quit voice",
-                                      "face control", "back to face"]):
+            self.dictate_mode = False
+            self.speak("Stopping MotionQ.")
+            return 'STOP_MOTIONQ'
+
+        if self.dictate_mode:
+            t_dict = normalize_command_text(raw_input)
+            self._pending_command = None
+            if any(k in t_dict for k in ["stop voice", "exit voice", "quit voice",
+                                           "face control", "back to face"]):
                 self.dictate_mode = False
                 self.speak("Switching back to face control.")
                 return 'EXIT'
-            if "stop dictating" in t or "stop dictation" in t or "exit dictation" in t:
+            if "stop dictating" in t_dict or "stop dictation" in t_dict or "exit dictation" in t_dict:
                 self.dictate_mode = False
                 print("\n🟢 [DICTATION OFF] Voice commands active.\n")
                 self.speak("Dictation off. Voice commands active.")
                 return True
-            if "dictate" in t or "dictation mode" in t:
+            if "dictate" in t_dict or "dictation mode" in t_dict:
                 self.dictate_mode = False
                 print("\n🟢 [DICTATION OFF] Voice commands active.\n")
                 self.speak("Dictation mode off. Voice commands active.")
                 return True
-            print(f"📝 [DICTATION ACTIVE — say 'stop dictation' to exit] Typing: '{t}'")
-            self._type_text(t)
+            formatted = _deterministic_cleanup(raw_input) if "\n" not in raw_input else raw_input
+            print(f"📝 [DICTATION ACTIVE — say 'stop dictation' to exit] Typing: '{formatted}'")
+            self._type_text(formatted)
             return True
+
+        t = normalize_conversational_command(raw_input)
+        print(f"🗣️  '{t}'")
+        if not t:
+            return False
 
         # ── Incomplete command continuation window ─────────────────────────
         now_mono = time.monotonic()
@@ -456,6 +532,10 @@ class VoiceCommandController:
             self.dictate_mode = True
             print("\n🟡 [DICTATION ON] Speech will be typed. Say 'stop dictation' to return to commands.\n")
             self.speak("Dictation mode on. Say stop dictation to return to commands.")
+            return True
+
+        # ── Overlay HUD (numbered elements / mouse-grid) & quiz options ─────
+        if self._handle_overlay_and_tests(t):
             return True
 
         # ── Smart click by text on screen ──────────────────────────────────
@@ -621,23 +701,17 @@ class VoiceCommandController:
             self.speak("All selected and copied.")
             return True
 
-        # ── Browser & websites ─────────────────────────────────────────────
+        # ── Browser & universal app launcher ───────────────────────────────
+        if "refresh apps" in t or "rescan apps" in t:
+            if self._app_launcher is not None:
+                cnt = self._app_launcher.refresh_cache()
+                self.speak(f"App index refreshed. Found {cnt} apps.")
+            return True
+
         if t.startswith("open "):
             target = t[5:].strip()
-            if target in WEBSITE_MAP:
-                webbrowser.open(WEBSITE_MAP[target])
-                self.speak(f"Opening {target}.")
+            if self._open_target(target):
                 return True
-            if target in APP_MAP:
-                key = "windows" if self._is_windows else "linux"
-                self._run(APP_MAP[target][key])
-                self.speak(f"Opening {target}.")
-                return True
-            for fname, path in FOLDER_MAP.items():
-                if fname in target:
-                    self._open_folder(path)
-                    self.speak(f"Opening {fname}.")
-                    return True
 
         if t.startswith("search for ") or t.startswith("search "):
             query = (t[11:] if t.startswith("search for ") else t[7:]).strip()
@@ -658,6 +732,10 @@ class VoiceCommandController:
                 return False
             webbrowser.open(f"https://www.youtube.com/results?search_query={query.replace(' ', '+')}")
             self.speak(f"Searching YouTube for {query}.")
+            return True
+
+        # ── YouTube, Docs & PowerPoint hands-free workflows ────────────────
+        if self._handle_youtube_docs_ppt(t):
             return True
 
         if "new tab" in t:
@@ -1188,32 +1266,340 @@ class VoiceCommandController:
         # ── Help ───────────────────────────────────────────────────────────
         if "help" in t or "what can you do" in t or "commands" in t:
             self.speak(
-                "You can say: open, search, scroll, click on [word], "
-                "read page, switch to [app], quick reply [key], "
-                "record macro, run macro [name], "
-                "type, screenshot, take photo, "
-                "volume up, volume down, mute, play, pause, "
-                "compose email, whatsapp, timer, reminder, "
-                "magnifier, narrator on, high contrast, zoom page, "
-                "translate, define, new google doc, "
-                "go to tab [number], open last closed tab, "
-                "shutdown, lock screen, and more. "
-                "Say stop voice to exit."
+                "You can say: open any app, search, youtube, click any button, "
+                "show numbers, show grid, select option A B C D, "
+                "new slide, next slide, bold, bullet list, read screen, "
+                "dictate, switch to any window, and stop motionq to return to standby."
             )
             return True
 
+        if allow_ai and not self._ai_resolving and self._try_natural_ai_fallback(raw_input):
+            return True
+
         return False
+
+    # ══════════════════════════════════════════════════════════════════════
+    # Universal Windows app launcher, UIA overlays, YouTube / Docs / PPT / Tests
+    # ══════════════════════════════════════════════════════════════════════
+
+    def _active_window_title(self) -> str:
+        if PYGETWINDOW_AVAILABLE:
+            try:
+                win = gw.getActiveWindow()
+                if win and win.title:
+                    return win.title.lower()
+            except Exception:
+                pass
+        return ""
+
+    def _open_target(self, target: str) -> bool:
+        if not target:
+            return False
+        if target in WEBSITE_MAP:
+            webbrowser.open(WEBSITE_MAP[target])
+            self.speak(f"Opening {target}.")
+            return True
+        for fname, path in FOLDER_MAP.items():
+            if fname in target:
+                self._open_folder(path)
+                self.speak(f"Opening {fname}.")
+                return True
+        if self._is_windows and self._app_launcher is not None:
+            ok, resolved_name = self._app_launcher.open_app(target)
+            if ok:
+                self.speak(f"Opening {resolved_name}.")
+                return True
+        if target in APP_MAP:
+            key = "windows" if self._is_windows else "linux"
+            self._run(APP_MAP[target][key])
+            self.speak(f"Opening {target}.")
+            return True
+        if re.match(r"^[a-z0-9.-]+\.[a-z]{2,}$", target):
+            url = target if target.startswith("http") else f"https://{target}"
+            webbrowser.open(url)
+            self.speak(f"Opening {target}.")
+            return True
+        self.speak(f"Could not find {target} on this laptop.")
+        return True
+
+    def _handle_overlay_and_tests(self, t: str) -> bool:
+        # Show clickable UIA numbers overlay
+        if t in ("show numbers", "show labels", "label screen", "number screen"):
+            if self._ui_ctrl is None or self._overlay is None:
+                self.speak("Screen labels unavailable.")
+                return True
+            elements = self._ui_ctrl.list_clickable_elements(max_items=50)
+            if not elements:
+                self.speak("No clickable UI elements detected. Opening screen grid.")
+                self._overlay.show_grid()
+                return True
+            count = self._overlay.show_numbers(elements)
+            self.speak(f"Showing {count} clickable items. Say click and the number.")
+            return True
+
+        if t in ("show grid", "mouse grid", "open grid"):
+            if self._overlay is None:
+                return False
+            self._overlay.show_grid()
+            self.speak("Grid ready. Say grid and a number, or click and a number.")
+            return True
+
+        if t in ("hide numbers", "hide labels", "hide grid", "close grid", "cancel grid"):
+            if self._overlay is not None:
+                self._overlay.hide()
+            return True
+
+        m_grid = re.match(r"^(?:grid|zoom|sector)\s+(\d+)$", t)
+        if m_grid and self._overlay is not None:
+            cell = int(m_grid.group(1))
+            if self._overlay.zoom_grid(cell):
+                return True
+
+        m_drag = re.match(r"^drag\s+(\d+)\s+to\s+(\d+)$", t)
+        if m_drag and self._overlay is not None:
+            src, dst = int(m_drag.group(1)), int(m_drag.group(2))
+            if self._overlay.drag_cells(src, dst):
+                return True
+
+        m_num = re.match(
+            r"^(?:(double click|right click|click|press|number|tap)\s+)?(\d+)$", t
+        )
+        if m_num and self._overlay is not None and self._overlay._mode is not None:
+            action_kw = (m_num.group(1) or "click").strip()
+            num = int(m_num.group(2))
+            btn = "right" if action_kw == "right click" else "left"
+            clicks = 2 if action_kw == "double click" else 1
+            ok, label = self._overlay.click_numbered(num, button=btn, clicks=clicks)
+            if ok:
+                self.speak(f"Clicked {label}.")
+            else:
+                self.speak(f"Number {num} is not visible.")
+            return True
+
+        # Taking online tests hands-free (MCQ / Forms / Surveys)
+        m_opt = re.match(
+            r"^(?:select|choose|pick|mark)\s+(?:option|choice|answer)\s+(.+)$", t
+        )
+        if m_opt and self._ui_ctrl is not None:
+            opt = m_opt.group(1).strip()
+            ok, label = self._ui_ctrl.select_test_option(opt)
+            if ok:
+                self.speak(f"Selected {label}.")
+            else:
+                self.speak(f"Could not find option {opt}.")
+            return True
+
+        if t in ("next question", "next field", "next box", "next placeholder"):
+            if PYAUTOGUI_AVAILABLE:
+                pyautogui.press("tab")
+            return True
+        if t in ("previous question", "previous field", "previous box"):
+            self._hotkey("shift", "tab")
+            return True
+        if t in ("check box", "toggle check", "select box"):
+            if PYAUTOGUI_AVAILABLE:
+                pyautogui.press("space")
+            return True
+
+        return False
+
+    def _handle_youtube_docs_ppt(self, t: str) -> bool:
+        active = self._active_window_title()
+
+        # YouTube controls
+        if "skip ad" in t or "skip ads" in t:
+            if self._ui_ctrl is not None:
+                ok, _ = self._ui_ctrl.click_by_label("skip")
+                if ok:
+                    self.speak("Skipped ad.")
+                    return True
+            self.speak("Skip button not found.")
+            return True
+        if t in ("theater mode", "theatre mode"):
+            if PYAUTOGUI_AVAILABLE:
+                pyautogui.press("t")
+            return True
+        if t in ("miniplayer", "mini player"):
+            if PYAUTOGUI_AVAILABLE:
+                pyautogui.press("i")
+            return True
+        if t in ("captions", "subtitles", "captions on", "captions off", "toggle captions"):
+            if PYAUTOGUI_AVAILABLE:
+                pyautogui.press("c")
+            return True
+        if t in ("skip forward", "forward 10 seconds", "fast forward"):
+            if PYAUTOGUI_AVAILABLE:
+                pyautogui.press("l")
+            return True
+        if t in ("rewind", "back 10 seconds", "rewind 10 seconds"):
+            if PYAUTOGUI_AVAILABLE:
+                pyautogui.press("j")
+            return True
+        if "next video" in t:
+            self._hotkey("shift", "n")
+            return True
+        if "previous video" in t:
+            self._hotkey("shift", "p")
+            return True
+        if t in ("speed up", "faster", "faster playback"):
+            self._hotkey("shift", ">")
+            return True
+        if t in ("slow down", "slower", "slower playback"):
+            self._hotkey("shift", "<")
+            return True
+        if (t in ("full screen", "fullscreen") or "youtube fullscreen" in t) and "youtube" in active:
+            if PYAUTOGUI_AVAILABLE:
+                pyautogui.press("f")
+            return True
+        if t in ("play", "resume video", "play video") and "youtube" in active:
+            if PYAUTOGUI_AVAILABLE:
+                pyautogui.press("k")
+            return True
+        if t in ("pause", "pause video") and "youtube" in active:
+            if PYAUTOGUI_AVAILABLE:
+                pyautogui.press("k")
+            return True
+        if t in ("mute video",) and "youtube" in active:
+            if PYAUTOGUI_AVAILABLE:
+                pyautogui.press("m")
+            return True
+
+        # Docs / Word formatting
+        if t == "bold":
+            self._hotkey("ctrl", "b")
+            return True
+        if t == "italic":
+            self._hotkey("ctrl", "i")
+            return True
+        if t == "underline":
+            self._hotkey("ctrl", "u")
+            return True
+        if t in ("bullet list", "bulleted list"):
+            self._hotkey("ctrl", "shift", "8")
+            return True
+        if t in ("numbered list", "number list"):
+            self._hotkey("ctrl", "shift", "7")
+            return True
+        if t in ("heading 1", "heading one"):
+            self._hotkey("ctrl", "alt", "1")
+            return True
+        if t in ("heading 2", "heading two"):
+            self._hotkey("ctrl", "alt", "2")
+            return True
+        if t in ("heading 3", "heading three"):
+            self._hotkey("ctrl", "alt", "3")
+            return True
+        if t in ("normal text", "body text"):
+            self._hotkey("ctrl", "alt", "0")
+            return True
+        if t == "align left":
+            self._hotkey("ctrl", "shift", "l")
+            return True
+        if t in ("align center", "center align"):
+            self._hotkey("ctrl", "shift", "e")
+            return True
+        if t == "align right":
+            self._hotkey("ctrl", "shift", "r")
+            return True
+        if t in ("new paragraph", "next paragraph"):
+            if PYAUTOGUI_AVAILABLE:
+                pyautogui.press("enter")
+            return True
+        if t in ("new line", "next line"):
+            self._hotkey("shift", "enter")
+            return True
+        if t in ("increase font", "increase font size"):
+            self._hotkey("ctrl", "shift", ">")
+            return True
+        if t in ("decrease font", "decrease font size"):
+            self._hotkey("ctrl", "shift", "<")
+            return True
+
+        # PowerPoint / Google Slides workflows
+        if t in ("new slide", "add slide", "insert slide"):
+            self._hotkey("ctrl", "m")
+            self.speak("New slide added.")
+            return True
+        if t == "duplicate slide":
+            self._hotkey("ctrl", "d")
+            return True
+        if t == "delete slide":
+            if PYAUTOGUI_AVAILABLE:
+                pyautogui.press("delete")
+            return True
+        if t in ("start slideshow", "present slideshow", "present from beginning"):
+            if PYAUTOGUI_AVAILABLE:
+                pyautogui.press("f5")
+            return True
+        if t in ("present from here", "present current slide"):
+            self._hotkey("shift", "f5")
+            return True
+        if t == "next slide":
+            if PYAUTOGUI_AVAILABLE:
+                pyautogui.press("pagedown")
+            return True
+        if t == "previous slide":
+            if PYAUTOGUI_AVAILABLE:
+                pyautogui.press("pageup")
+            return True
+        if t in ("end slideshow", "exit slideshow", "stop slideshow"):
+            if PYAUTOGUI_AVAILABLE:
+                pyautogui.press("escape")
+            return True
+
+        return False
+
+    def _try_natural_ai_fallback(self, raw_text: str) -> bool:
+        if not WISPR_VOICE_AVAILABLE or not raw_text.strip():
+            return False
+        labels: list[str] = []
+        if self._ui_ctrl is not None:
+            labels = [
+                el["name"]
+                for el in self._ui_ctrl.list_clickable_elements(max_items=25)
+                if el.get("name")
+            ]
+        actions = resolve_natural_intent_ai(
+            raw_text,
+            active_window_title=self._active_window_title(),
+            visible_labels=labels,
+        )
+        if not actions:
+            return False
+
+        self._ai_resolving = True
+        handled_any = False
+        try:
+            for act in actions:
+                cmd = act.get("cmd", "").strip()
+                if not cmd:
+                    continue
+                print(f"🧠 [Natural Intent] → '{cmd}'")
+                res = self.execute(cmd, allow_ai=False)
+                if res:
+                    handled_any = True
+                if len(actions) > 1:
+                    time.sleep(0.25)
+        finally:
+            self._ai_resolving = False
+        return handled_any
 
     # ══════════════════════════════════════════════════════════════════════
     # Smart click by text (OCR)
     # ══════════════════════════════════════════════════════════════════════
 
     def _smart_click(self, target_text: str):
-        """Take a screenshot, OCR it, find target_text, click its centre."""
-        if not OCR_AVAILABLE:
-            self.speak("Smart click requires pytesseract. Please install it.")
-            return
+        """Click target UI element natively via Windows UIA first, then OCR fallback."""
         if not PYAUTOGUI_AVAILABLE:
+            return
+        if self._ui_ctrl is not None:
+            ok, matched = self._ui_ctrl.click_by_label(target_text)
+            if ok:
+                self.speak(f"Clicked {matched}.")
+                return
+
+        if not OCR_AVAILABLE:
+            self.speak(f"Could not find '{target_text}'. Say show numbers or show grid.")
             return
         self.speak(f"Looking for: {target_text}.")
         try:
@@ -1240,19 +1626,26 @@ class VoiceCommandController:
                 self.speak(f"Could not find '{target_text}' on screen.")
         except Exception as e:
             print(f"Smart click error: {e}")
-            self.speak("Smart click failed.")
+            self.speak("Could not find that on screen. Say show numbers or show grid.")
 
     # ══════════════════════════════════════════════════════════════════════
-    # Screen reader (OCR → TTS)
+    # Screen reader (UIA + OCR → TTS)
     # ══════════════════════════════════════════════════════════════════════
 
     def _read_screen(self):
-        if not OCR_AVAILABLE:
-            self.speak("Screen reader requires pytesseract. Please install it.")
-            return
         if not PYAUTOGUI_AVAILABLE:
             return
         self.speak("Reading the screen now.")
+        uia_text = ""
+        if self._ui_ctrl is not None:
+            uia_text = self._ui_ctrl.read_foreground_text(max_chars=700)
+        if uia_text:
+            self.speak(uia_text)
+            return
+
+        if not OCR_AVAILABLE:
+            self.speak("No readable UI text found on screen.")
+            return
         try:
             screenshot = pyautogui.screenshot()
             text = pytesseract.image_to_string(screenshot, config='--psm 6')
@@ -1659,6 +2052,9 @@ class VoiceCommandController:
                     cmd_result = self.execute(text)
                     if cmd_result == 'EXIT':
                         break
+                    if cmd_result == 'STOP_MOTIONQ':
+                        result = 'STOP_MOTIONQ'
+                        break
                     if cmd_result == 'KEYBOARD':
                         result = 'KEYBOARD'
                         break
@@ -1675,6 +2071,11 @@ class VoiceCommandController:
             self.dictate_mode = False
             self._pending_command = None
             self._active_listener = None
+            if self._overlay is not None:
+                try:
+                    self._overlay.shutdown()
+                except Exception:
+                    pass
             if self._recording:
                 try:
                     self._stop_macro()
@@ -1689,6 +2090,23 @@ class VoiceCommandController:
     # ══════════════════════════════════════════════════════════════════════
 
     def _build_recognizer(self, stop_flag=None):
+        if WISPR_VOICE_AVAILABLE and WisprGroqListener is not None:
+            listener = WisprGroqListener(
+                cooldown=0.25,
+                is_muted_fn=self.is_mic_suppressed,
+                is_dictating_fn=lambda: self.dictate_mode,
+                diagnostics=self.diagnostics,
+            )
+            if listener.ready:
+                self._active_listener = listener
+                with contextlib.closing(listener.listen(stop_event=stop_flag)) as stream_gen:
+                    for text in stream_gen:
+                        if stop_flag is not None and stop_flag.is_set():
+                            break
+                        if not self.is_mic_suppressed():
+                            yield text
+                return
+
         if ROBUST_VOSK_AVAILABLE:
             print("📡 Using Robust Vosk (Indian accent, offline)")
             listener = RobustVoskListener(

@@ -268,16 +268,33 @@ COMMAND_PREFIXES = {
     "window left", "window right",
     "new doc", "new sheet", "new presentation",
     "new google doc", "new google sheet", "new google slide",
+    # ── universal hands-free workflows (YouTube, Docs, PPT, Tests, Overlays) ──
+    "stop motionq", "stop motion q", "stop motion cue",
+    "exit motionq", "exit motion q", "exit motion cue",
+    "quit motionq", "quit motion q", "quit motion cue",
+    "show numbers", "show labels", "hide numbers", "hide labels",
+    "show grid", "hide grid", "close grid", "refresh apps",
+    "next field", "previous field", "next question", "previous question", "check box",
+    "skip ad", "theater mode", "miniplayer", "captions", "subtitles",
+    "skip forward", "rewind", "next video", "previous video", "speed up", "slow down",
+    "bold", "italic", "underline", "bullet list", "numbered list",
+    "new paragraph", "new line", "align left", "align center", "align right",
+    "new slide", "duplicate slide", "delete slide",
+    "start slideshow", "next slide", "previous slide", "end slideshow",
 
     # ── variable-argument prefixes ────────────────────────────────────────────
     # Everything AFTER the prefix is the dynamic argument.
     "stop", "exit", "quit", "face", "back", "back to",  # held heads for two/three-word exit commands
-    "open",           # open notepad / open youtube / open downloads / open chrome
+    "open",           # open notepad / open youtube / open downloads / open any installed app
     "search",         # search for cats / search python tutorials
     "youtube",        # youtube lo-fi music
     "type",           # type hello world
     "write",          # write my address is
     "click on",       # click on search bar
+    "select option",  # select option b
+    "choose option",  # choose option a
+    "grid",           # grid 5
+    "number",         # number 4
     "switch to",      # switch to chrome / switch to notepad
     "focus",          # focus chrome
     "go to tab",      # go to tab 3
@@ -309,6 +326,9 @@ INCOMPLETE_PREFIXES = {
     "stop",
     "exit",
     "quit",
+    "stop motion",
+    "exit motion",
+    "quit motion",
     "face",
     "back",
     "back to",
@@ -321,6 +341,10 @@ INCOMPLETE_PREFIXES = {
     "type",
     "write",
     "click on",
+    "select option",
+    "choose option",
+    "grid",
+    "number",
     "switch to",
     "focus",
     "go to window",
@@ -357,9 +381,15 @@ INCOMPLETE_PREFIXES = {
 
 # Compound command heads that accept only a closed set of completions.
 CLOSED_COMPOUND_HEADS = {
-    "stop":    {"stop voice", "stop dictation", "stop dictating", "stop recording", "stop macro"},
-    "exit":    {"exit voice", "exit dictation"},
-    "quit":    {"quit voice"},
+    "stop":    {
+        "stop voice", "stop dictation", "stop dictating", "stop recording", "stop macro",
+        "stop motionq", "stop motion q", "stop motion cue",
+    },
+    "exit":    {"exit voice", "exit dictation", "exit motionq", "exit motion q", "exit motion cue"},
+    "quit":    {"quit voice", "quit motionq", "quit motion q", "quit motion cue"},
+    "stop motion": {"stop motion q", "stop motion cue"},
+    "exit motion": {"exit motion q", "exit motion cue"},
+    "quit motion": {"quit motion q", "quit motion cue"},
     "face":    {"face control"},
     "back":    {"back to face"},
     "back to": {"back to face"},
@@ -372,6 +402,8 @@ HESITATION_FILLERS = {"that", "the", "a", "an", "uh", "um", "it", "this"}
 DICTATE_COMPOUND_EXIT_COMMANDS = {
     "stop dictation", "stop dictating", "exit dictation",
     "stop voice", "exit voice", "quit voice",
+    "stop motionq", "stop motion q", "stop motion cue",
+    "exit motionq", "exit motion q", "exit motion cue",
 }
 
 # Prefixes whose continuation text should stay literal (not app/command swapped).
@@ -781,6 +813,7 @@ class StrictListener(_AudioMixin):
         blocksize: int = DEFAULT_BLOCKSIZE,
         silence_timeout_sec: float = DEFAULT_SILENCE_TIMEOUT_SEC,
         diagnostics: bool = True,
+        exact_phrases: dict[str, str] | None = None,
     ):
         self.ready                = False
         self.cooldown             = cooldown
@@ -791,7 +824,23 @@ class StrictListener(_AudioMixin):
             silence_timeout_sec=silence_timeout_sec,
             diagnostics=diagnostics,
         )
-        self._grammar = grammar or STRICT_GRAMMAR
+        self._exact_phrases = (
+            {
+                normalize_command_text(k): v
+                for k, v in exact_phrases.items()
+                if normalize_command_text(k)
+            }
+            if exact_phrases
+            else {}
+        )
+        base_grammar = list(grammar) if grammar is not None else list(STRICT_GRAMMAR)
+        for phrase in self._exact_phrases:
+            if phrase not in base_grammar:
+                if "[unk]" in base_grammar:
+                    base_grammar.insert(base_grammar.index("[unk]"), phrase)
+                else:
+                    base_grammar.append(phrase)
+        self._grammar = base_grammar
         self._valid   = {w for w in self._grammar if w != "[unk]"}
         self._model   = self._load_vosk_model(
             model_name=self.model_name,
@@ -823,9 +872,10 @@ class StrictListener(_AudioMixin):
 
     def _evaluate_mode_candidate(self, text: str, word_results: list[dict], had_speech: bool):
         """
-        Validate a completed mode utterance against strict single-command rules:
+        Validate a completed mode/wake utterance against strict rules:
           1. VAD detected active speech frames.
-          2. Exact single normalized command word (reject multi-word & [unk]).
+          2. Exact configured multi-word phrase (if in exact_phrases) OR exact
+             single normalized command word (reject other multi-word & [unk]).
           3. Word confidence meets confidence_threshold when available.
         Returns (accepted_word_or_None, conf_or_None, rejection_reason).
         """
@@ -835,6 +885,20 @@ class StrictListener(_AudioMixin):
         normalized = " ".join(text.lower().split())
         if not normalized:
             return None, None, "empty transcript"
+
+        if normalized in self._exact_phrases:
+            expected_words = normalized.split()
+            conf = None
+            if word_results:
+                got_words = [str(w.get("word", "")).strip().lower() for w in word_results]
+                if got_words != expected_words:
+                    return None, None, f"phrase token mismatch ({got_words!r})"
+                confs = [float(w["conf"]) for w in word_results if "conf" in w]
+                if confs:
+                    conf = min(confs)
+                    if conf < self.confidence_threshold:
+                        return None, conf, f"low confidence ({conf:.2f} < {self.confidence_threshold:.2f})"
+            return self._exact_phrases[normalized], conf, ""
 
         words = normalized.split()
         if len(words) != 1:
