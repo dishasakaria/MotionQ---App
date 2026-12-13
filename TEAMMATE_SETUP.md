@@ -8,7 +8,7 @@ Follow this guide to run **MotionQ** cleanly on a Windows 10/11 laptop (includin
 
 ## Option A — Quick EXE Setup (No Python Needed)
 
-If your teammate zipped and sent you the compiled build folder (**`dist_caption_acceptance\MotionQ\`**):
+If your teammate zipped and sent you the compiled build folder (**`dist_release\MotionQ\`**):
 
 1. Extract the **entire** `MotionQ\` folder together (keep `MotionQ.exe`, `MotionQ_Wake.exe`, `MotionQ_Wake_Debug.exe`, `calibration_data.json`, and `_internal\` in the same directory).
 2. Right-click `MotionQ` folder properties → if Windows shows an **Unblock** checkbox, check it and click **Apply**.
