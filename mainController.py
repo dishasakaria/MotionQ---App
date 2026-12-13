@@ -21,6 +21,7 @@ for _stream in (sys.stdout, sys.stderr):
             pass
 
 import contextlib
+import queue
 import threading
 import time
 import traceback
@@ -57,6 +58,15 @@ except ImportError:
 voice_mode_active = threading.Event()
 voice_mic_released = threading.Event()
 app_shutdown_requested = threading.Event()
+pending_mode_switch_q: queue.Queue = queue.Queue(maxsize=4)
+
+MODE_RETURN_MAP = {
+    'MODE:EYE': 0,
+    'MODE:SMILE': 1,
+    'MODE:HEAD': 2,
+    'MODE:KEYBOARD': 4,
+    'KEYBOARD': 4,
+}
 
 # ── Speech recognition imports ────────────────────────────────────────────────
 
@@ -179,10 +189,18 @@ def _listen_with_pyaudio_vosk(confidence_threshold: float = 0.70):
                 close_mic(p, stream)
                 p, stream = None, None
                 voice_mic_released.set()
-                while voice_mode_active.is_set():
+                while voice_mode_active.is_set() and not app_shutdown_requested.is_set():
                     time.sleep(0.05)
                 voice_mic_released.clear()
-                while not voice_mode_active.is_set():
+                if app_shutdown_requested.is_set():
+                    yield STOP_MOTIONQ_SIGNAL
+                    break
+                while not pending_mode_switch_q.empty():
+                    try:
+                        yield pending_mode_switch_q.get_nowait()
+                    except queue.Empty:
+                        break
+                while not voice_mode_active.is_set() and not app_shutdown_requested.is_set():
                     try:
                         p, stream = open_mic()
                         consecutive_errors = 0
@@ -273,6 +291,11 @@ def listen_with_vosk(confidence_threshold: float = 0.70, diagnostics: bool = Tru
                     if app_shutdown_requested.is_set():
                         yield STOP_MOTIONQ_SIGNAL
                         break
+                    while not pending_mode_switch_q.empty():
+                        try:
+                            yield pending_mode_switch_q.get_nowait()
+                        except queue.Empty:
+                            break
                     first_run = False
                     continue
 
@@ -470,6 +493,17 @@ def run_feature(mode: int, cap, stop_flag: threading.Event,
             vc = VoiceCommandController(cap=cap)
             result = vc.run(stop_flag)
 
+            if result == 'STOP_MOTIONQ':
+                print("\n🛑 'stop motionq' requested — shutting down MotionQ...\n")
+                app_shutdown_requested.set()
+            elif result in MODE_RETURN_MAP and not stop_flag.is_set():
+                target_mode = MODE_RETURN_MAP[result]
+                print(f"\n🔀 Voice → {MODE_NAMES.get(target_mode, target_mode)}\n")
+                try:
+                    pending_mode_switch_q.put_nowait(target_mode)
+                except queue.Full:
+                    pass
+
         except Exception as e:
             print(f"❌ Voice mode error: {e}")
             traceback.print_exc()
@@ -478,16 +512,7 @@ def run_feature(mode: int, cap, stop_flag: threading.Event,
             voice_mode_active.clear()
 
         if result == 'STOP_MOTIONQ':
-            print("\n🛑 'stop motionq' requested — shutting down MotionQ...\n")
-            app_shutdown_requested.set()
             return
-
-        if result == 'KEYBOARD':
-            print("\n🔀 Voice → Keyboard mode\n")
-            stop_flag.clear()
-            run_keyboard_mode(
-                cap, stop_flag, eye_tracker=eye_tracker
-            )
 
 
     elif mode == 4:

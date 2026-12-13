@@ -59,6 +59,8 @@ WAKE_PHRASES = {
     "wake motion q": "START_MOTIONQ",
     "wake motion cue": "START_MOTIONQ",
 }
+WAKE_CONFIDENCE_THRESHOLD = 0.48
+WAKE_PHRASE_THRESHOLDS = {phrase: WAKE_CONFIDENCE_THRESHOLD for phrase in WAKE_PHRASES}
 
 STARTUP_SHORTCUT_NAME = "MotionQ Wake.lnk"
 _SINGLE_INSTANCE_MUTEX = "Local\\MotionQWakeServiceMutex"
@@ -171,6 +173,14 @@ def resolve_motionq_executable(prefer_source: bool = False) -> tuple[list[str], 
         packaged_exe = os.path.join(exe_dir, "MotionQ.exe")
         if os.path.isfile(packaged_exe):
             return [packaged_exe], exe_dir
+        project_root = os.path.abspath(os.path.join(exe_dir, "..", ".."))
+        for candidate_rel in (
+            os.path.join("dist_acceptance", "MotionQ", "MotionQ.exe"),
+            os.path.join("dist_release", "MotionQ", "MotionQ.exe"),
+        ):
+            cand = os.path.join(project_root, candidate_rel)
+            if os.path.isfile(cand):
+                return [cand], os.path.dirname(cand)
 
     repo_dir = os.path.dirname(os.path.abspath(__file__))
     if not prefer_source:
@@ -716,8 +726,9 @@ def run_wake_loop(
             grammar=["[unk]"],
             cooldown=2.0,
             model_name="model",
-            confidence_threshold=0.58,
+            confidence_threshold=0.70,
             exact_phrases=WAKE_PHRASES,
+            exact_phrase_thresholds=WAKE_PHRASE_THRESHOLDS,
             diagnostics=True,
         )
     except Exception as exc:

@@ -15,8 +15,11 @@ from __future__ import annotations
 import io
 import json
 import os
+import queue
 import re
+import threading
 import time
+import traceback
 import wave
 from typing import Any
 
@@ -25,9 +28,11 @@ import requests
 
 from motionq_config import get_config
 from vosk_backend import (
+    DEFAULT_MODE_CONFIDENCE,
     NUMPY_AVAILABLE,
     SAMPLE_RATE,
     SD_AVAILABLE,
+    STANDALONE_MODE_WORDS,
     SmartListener,
     _AudioMixin,
     normalize_command_text,
@@ -264,6 +269,16 @@ def normalize_conversational_command(raw_text: str) -> str:
     if is_stop_motionq_phrase(norm):
         return "stop motionq"
 
+    # Correct common Indian-English Vosk/Whisper confusions for voice exit & mode switch
+    norm = re.sub(
+        r"\b(stop|exit|quit)\s+(?:points|boys|wise|twice|choice)\b",
+        r"\1 voice",
+        norm,
+    )
+    norm = re.sub(r"^switch to (?:i|high)\b", "switch to eye", norm)
+    norm = re.sub(r"^switch to (?:had|hat|hit)\b", "switch to head", norm)
+    norm = re.sub(r"^switch to small\b", "switch to smile", norm)
+
     changed = True
     while changed:
         changed = False
@@ -365,6 +380,9 @@ def resolve_natural_intent_ai(
         "{\"cmd\": \"skip ad\"} | {\"cmd\": \"captions\"}\n"
         "- {\"cmd\": \"scroll down\"} | {\"cmd\": \"scroll up\"} | {\"cmd\": \"read screen\"}\n"
         "- {\"cmd\": \"type <exact cleaned text>\"}\n"
+        "- {\"cmd\": \"switch to eye\"} | {\"cmd\": \"switch to smile\"} | "
+        "{\"cmd\": \"switch to head\"} | {\"cmd\": \"switch to keyboard\"}\n"
+        "- {\"cmd\": \"show captions\"} | {\"cmd\": \"hide captions\"}\n"
         "- {\"cmd\": \"stop voice\"} | {\"cmd\": \"stop motionq\"}\n"
         "If the speech is unclear noise or unrelated background chatter, return {\"actions\": []}."
     )
@@ -419,13 +437,25 @@ def resolve_natural_intent_ai(
         return []
 
 
+class _CompositeStopEvent:
+    """Thread-safe stop event combining caller stop_event and internal listener stop."""
+
+    def __init__(self, external, internal: threading.Event):
+        self._ext = external
+        self._int = internal
+
+    def is_set(self) -> bool:
+        return self._int.is_set() or (self._ext is not None and self._ext.is_set())
+
+
 class WisprGroqListener(_AudioMixin):
     """
     Wispr-Flow-style voice listener:
       - Captures speech locally via sounddevice VAD & pre-speech buffer
+      - Runs incremental non-blocking offline Vosk decoding + live partials
       - Transcribes speech via Groq whisper-large-v3-turbo (Indian English)
-      - Seamlessly decodes via cached offline Indian-English Vosk (model-en-in)
-        if Groq API key is absent, invalid, or offline
+      - Seamlessly falls back to already-decoded offline Indian-English Vosk
+        (model-en-in) with zero stall when Groq is unconfigured or offline
     """
 
     def __init__(
@@ -443,6 +473,8 @@ class WisprGroqListener(_AudioMixin):
         self._cfg = get_config()
         self._session = requests.Session()
         self._groq_auth_failed = False
+        self._groq_retry_at = 0.0
+        self.last_utterance_meta: dict[str, Any] = {}
 
         self._init_audio(
             blocksize=400,
@@ -463,15 +495,17 @@ class WisprGroqListener(_AudioMixin):
             diagnostics=diagnostics,
         )
         self._offline_rec = getattr(self._offline_listener, "_rec", None)
+        if self._offline_rec is not None and hasattr(self._offline_rec, "SetWords"):
+            self._offline_rec.SetWords(True)
 
         if not (SD_AVAILABLE and NUMPY_AVAILABLE):
             return
         if self._groq_enabled() or self._offline_listener.ready:
             self.ready = True
             mode_label = (
-                f"Groq {self._cfg.groq_stt_model} + offline Vosk fallback"
+                f"Groq {self._cfg.groq_stt_model} + incremental offline Vosk fallback"
                 if self._groq_enabled()
-                else "Offline Indian-English Vosk (model-en-in)"
+                else "Incremental Offline Indian-English Vosk (model-en-in)"
             )
             print(f"✅ WisprGroqListener ready ({mode_label})")
 
@@ -479,10 +513,14 @@ class WisprGroqListener(_AudioMixin):
         self._cfg = get_config()
         if self._cfg.voice_engine == "vosk":
             return False
-        return bool(self._cfg.groq_api_key) and not self._groq_auth_failed
+        if self._groq_auth_failed or time.monotonic() < self._groq_retry_at:
+            return False
+        return bool(self._cfg.groq_api_key)
 
-    def _transcribe_groq(self, chunks: list[np.ndarray]) -> tuple[str | None, str]:
-        """Send captured PCM WAV to Groq STT; return (transcript_or_None, status_note)."""
+    def _transcribe_groq(
+        self, chunks: list[np.ndarray]
+    ) -> tuple[str | None, str, dict[str, float]]:
+        """Send captured PCM WAV to Groq STT; return (transcript_or_None, status, meta)."""
         wav_bytes = _encode_wav_bytes(chunks, SAMPLE_RATE)
         headers = {"Authorization": f"Bearer {self._cfg.groq_api_key}"}
         files = {"file": ("speech.wav", wav_bytes, "audio/wav")}
@@ -499,72 +537,144 @@ class WisprGroqListener(_AudioMixin):
                 headers=headers,
                 files=files,
                 data=data,
-                timeout=(2.0, self._cfg.stt_timeout_sec),
+                timeout=(1.2, self._cfg.stt_timeout_sec),
             )
         except requests.RequestException as exc:
-            return None, f"network fallback ({exc.__class__.__name__})"
+            self._groq_retry_at = time.monotonic() + 30.0
+            return None, f"network fallback ({exc.__class__.__name__})", {}
 
         if resp.status_code in (401, 403):
             self._groq_auth_failed = True
             print("⚠️  GROQ_API_KEY unauthorized — switching automatically to offline Vosk.")
-            return None, "auth_failed"
+            return None, "auth_failed", {}
+
+        if resp.status_code >= 500 or resp.status_code == 429:
+            self._groq_retry_at = time.monotonic() + 20.0
+            return None, f"http_{resp.status_code}", {}
 
         if resp.status_code != 200:
-            return None, f"http_{resp.status_code}"
+            return None, f"http_{resp.status_code}", {}
 
         try:
             body: dict[str, Any] = resp.json()
         except Exception:
-            return None, "bad_json"
+            return None, "bad_json", {}
 
         text = str(body.get("text", "")).strip()
         if not text:
-            return "", "empty"
+            return "", "empty", {}
 
         segments = body.get("segments") or []
         avg_no_speech = 0.0
+        avg_logprob = 0.0
         if segments:
             probs = [float(s.get("no_speech_prob", 0.0)) for s in segments]
+            lps = [float(s.get("avg_logprob", 0.0)) for s in segments]
             avg_no_speech = sum(probs) / max(1, len(probs))
+            avg_logprob = sum(lps) / max(1, len(lps))
             if avg_no_speech > 0.75:
-                return "", f"no_speech ({avg_no_speech:.2f})"
+                return "", f"no_speech ({avg_no_speech:.2f})", {"no_speech_prob": avg_no_speech}
 
         norm_plain = normalize_command_text(text)
         if norm_plain in _HALLUCINATION_PHRASES:
-            return "", "hallucination_filtered"
+            return "", "hallucination_filtered", {}
         if norm_plain == "thank you" and avg_no_speech > 0.45:
-            return "", "hallucination_filtered"
+            return "", "hallucination_filtered", {}
 
-        return text, "ok"
+        return text, "ok", {"no_speech_prob": avg_no_speech, "avg_logprob": avg_logprob}
+
+    def _consume_offline_chunk(self, chunk: np.ndarray, offline_parts: list[dict]) -> str | None:
+        """Feed one float32 chunk incrementally into cached Vosk and return current partial if any."""
+        rec = self._offline_rec
+        if rec is None:
+            return None
+        pcm = (np.clip(chunk, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
+        if rec.AcceptWaveform(pcm):
+            part = json.loads(rec.Result())
+            if part.get("text") or part.get("result"):
+                offline_parts.append(part)
+            return None
+        partial = json.loads(rec.PartialResult()).get("partial", "").strip()
+        return partial or None
+
+    def _finalize_offline_incremental(self, offline_parts: list[dict]) -> tuple[str, list[dict]]:
+        """Collect intermediate + final incremental Vosk results cleanly (~10-25ms)."""
+        rec = self._offline_rec
+        if rec is None:
+            return "", []
+        final_part = json.loads(rec.FinalResult())
+        parts = list(offline_parts)
+        if final_part.get("text") or final_part.get("result"):
+            parts.append(final_part)
+        if hasattr(rec, "Reset"):
+            rec.Reset()
+        texts: list[str] = []
+        word_results: list[dict] = []
+        for part in parts:
+            t = part.get("text", "").strip()
+            if t:
+                texts.append(t)
+            if part.get("result"):
+                word_results.extend(part["result"])
+        return " ".join(texts).strip().lower(), word_results
 
     def _transcribe_offline_vosk(self, chunks: list[np.ndarray], dictating: bool) -> str | None:
-        """Decode captured float32 chunks with cached offline Indian-English Vosk."""
+        """Batch offline Vosk helper (preserved for direct API tests/calls)."""
         if not self._offline_listener.ready or self._offline_rec is None:
             return None
-        rec = self._offline_rec
-        if hasattr(rec, "Reset"):
-            rec.Reset()
-        parts: list[str] = []
+        if hasattr(self._offline_rec, "Reset"):
+            self._offline_rec.Reset()
+        parts: list[dict] = []
         for chunk in chunks:
-            pcm = (np.clip(chunk, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
-            if rec.AcceptWaveform(pcm):
-                res = json.loads(rec.Result())
-                t = res.get("text", "").strip()
-                if t:
-                    parts.append(t)
-        final = json.loads(rec.FinalResult())
-        ft = final.get("text", "").strip()
-        if ft:
-            parts.append(ft)
-        if hasattr(rec, "Reset"):
-            rec.Reset()
-        raw = " ".join(parts).strip()
+            self._consume_offline_chunk(chunk, parts)
+        raw, word_results = self._finalize_offline_incremental(parts)
         if not raw:
             return None
         if dictating:
             return normalize_motionq_phrases(raw)
-        resolved, _ = self._offline_listener._resolve_command_utterance(raw)
+        resolved, _ = self._offline_listener._resolve_command_utterance(
+            raw, word_results=word_results
+        )
         return resolved
+
+    @staticmethod
+    def _validate_standalone_mode(
+        candidate: str,
+        raw_text: str,
+        backend_used: str,
+        word_results: list[dict] | None = None,
+        seg_meta: dict[str, float] | None = None,
+    ) -> tuple[bool, float | None]:
+        """
+        Ensure single-word mode switches ('eye', 'smile', 'head', 'keyboard') ONLY
+        pass when spoken cleanly standalone with sufficient confidence.
+        """
+        if candidate not in STANDALONE_MODE_WORDS:
+            return True, None
+
+        raw_words = normalize_command_text(re.sub(r"[.!?,;:\"']+$", "", raw_text)).split()
+        if raw_words != [candidate]:
+            return False, None
+
+        if backend_used == "vosk-offline" and word_results:
+            if (
+                len(word_results) != 1
+                or str(word_results[0].get("word", "")).strip().lower() != candidate
+            ):
+                return False, None
+            if "conf" in word_results[0]:
+                conf = float(word_results[0]["conf"])
+                return conf >= DEFAULT_MODE_CONFIDENCE, conf
+            return True, None
+
+        if backend_used.startswith("groq:") and seg_meta:
+            nsp = float(seg_meta.get("no_speech_prob", 0.0))
+            alp = float(seg_meta.get("avg_logprob", 0.0))
+            if nsp > 0.35 or alp < -0.65:
+                return False, max(0.0, 1.0 - nsp)
+            return True, max(0.0, 1.0 - nsp)
+
+        return True, None
 
     def _utterance_has_real_speech(self, chunks: list[np.ndarray]) -> bool:
         if not chunks:
@@ -576,7 +686,13 @@ class WisprGroqListener(_AudioMixin):
         peak = float(np.max(np.abs(audio)))
         return peak >= 0.015 and rms >= max(self._noise_floor * 1.35, 0.004)
 
-    def listen(self, stop_event=None, calibrate_first: bool = True):
+    def listen(
+        self,
+        stop_event=None,
+        calibrate_first: bool = True,
+        on_partial_fn=None,
+        on_state_fn=None,
+    ):
         if not self.ready:
             return
         if stop_event is not None and stop_event.is_set():
@@ -584,98 +700,281 @@ class WisprGroqListener(_AudioMixin):
         self._reset_audio_state()
         if self._offline_listener.ready:
             self._offline_listener._clear_pending_command()
+        if self._offline_rec is not None and hasattr(self._offline_rec, "Reset"):
+            self._offline_rec.Reset()
 
         if calibrate_first and not self.calibrate(stop_event=stop_event):
             return
         if stop_event is not None and stop_event.is_set():
             return
 
-        utterance_chunks: list[np.ndarray] = []
+        local_stop = threading.Event()
+        combo_stop = _CompositeStopEvent(stop_event, local_stop)
+        utterance_q: queue.Queue = queue.Queue(maxsize=8)
+        ingest_done_sentinel = object()
+        ingest_error: list[BaseException | None] = [None]
         last_yield = 0.0
-        max_q_wait_ms = 0.0
 
         print("🔊 Listening for voice commands (Wispr Flow mode) …\n")
 
+        def _ingest_loop() -> None:
+            utterance_chunks: list[np.ndarray] = []
+            offline_parts: list[dict] = []
+            max_q_wait_ms = 0.0
+            last_partial = ""
+            speech_started = False
+            try:
+                for kind, payload, capture_ts, enqueue_ts, dequeue_ts in self._iter_audio_events(
+                    stop_event=combo_stop, emit_idle=True
+                ):
+                    if combo_stop.is_set():
+                        break
+                    if kind == "IDLE":
+                        continue
+
+                    q_wait_ms = (dequeue_ts - enqueue_ts) * 1000.0
+                    if q_wait_ms > max_q_wait_ms:
+                        max_q_wait_ms = q_wait_ms
+
+                    if kind == "DISCARD":
+                        utterance_chunks.clear()
+                        offline_parts.clear()
+                        if self._offline_rec is not None and hasattr(self._offline_rec, "Reset"):
+                            self._offline_rec.Reset()
+                        max_q_wait_ms = 0.0
+                        last_partial = ""
+                        speech_started = False
+                        continue
+
+                    if kind == "AUDIO":
+                        utterance_chunks.append(payload)
+                        if not speech_started:
+                            speech_started = True
+                            if on_state_fn is not None and self._groq_enabled():
+                                on_state_fn("listening_speech")
+                        # Feed Vosk incrementally while user speaks (prevents EOS batch lag & queue backlog)
+                        partial = self._consume_offline_chunk(payload, offline_parts)
+                        if (
+                            partial
+                            and partial != last_partial
+                            and on_partial_fn is not None
+                            and not self._groq_enabled()
+                        ):
+                            last_partial = partial
+                            on_partial_fn(partial)
+
+                    elif kind == "END":
+                        chunks = utterance_chunks
+                        utterance_chunks = []
+                        parts_snap = offline_parts
+                        offline_parts = []
+                        q_wait_snapshot = max_q_wait_ms
+                        max_q_wait_ms = 0.0
+                        last_partial = ""
+                        speech_started = False
+
+                        v_t0 = time.perf_counter()
+                        vosk_raw, vosk_words = self._finalize_offline_incremental(parts_snap)
+                        vosk_ms = (time.perf_counter() - v_t0) * 1000.0
+
+                        item = (
+                            chunks,
+                            vosk_raw,
+                            vosk_words,
+                            vosk_ms,
+                            q_wait_snapshot,
+                            float(payload) if payload else capture_ts,
+                            self._audio_q.qsize(),
+                        )
+                        try:
+                            utterance_q.put_nowait(item)
+                        except queue.Full:
+                            try:
+                                utterance_q.get_nowait()
+                            except queue.Empty:
+                                pass
+                            try:
+                                utterance_q.put_nowait(item)
+                            except queue.Full:
+                                pass
+            except Exception as exc:
+                ingest_error[0] = exc
+                print(f"❌ Audio ingestion error in WisprAudioIngestThread: {exc}")
+                traceback.print_exc()
+            finally:
+                utterance_chunks.clear()
+                offline_parts.clear()
+                sentinel_queued = False
+                deadline = time.monotonic() + 0.5
+                while not sentinel_queued and not combo_stop.is_set():
+                    try:
+                        utterance_q.put(ingest_done_sentinel, timeout=0.05)
+                        sentinel_queued = True
+                    except queue.Full:
+                        if time.monotonic() >= deadline:
+                            break
+                if not sentinel_queued:
+                    try:
+                        utterance_q.put_nowait(ingest_done_sentinel)
+                    except queue.Full:
+                        if combo_stop.is_set():
+                            try:
+                                utterance_q.get_nowait()
+                                utterance_q.put_nowait(ingest_done_sentinel)
+                            except (queue.Empty, queue.Full):
+                                pass
+
+        ingest_thread = threading.Thread(
+            target=_ingest_loop,
+            name="WisprAudioIngestThread",
+            daemon=True,
+        )
+        ingest_thread.start()
+
         try:
-            for kind, payload, capture_ts, enqueue_ts, dequeue_ts in self._iter_audio_events(
-                stop_event=stop_event, emit_idle=True
-            ):
-                if kind == "IDLE":
+            while True:
+                if stop_event is not None and stop_event.is_set():
+                    break
+                if local_stop.is_set():
+                    break
+                try:
+                    item = utterance_q.get(timeout=0.05)
+                except queue.Empty:
+                    if combo_stop.is_set() or not ingest_thread.is_alive():
+                        break
                     continue
 
-                q_wait_ms = (dequeue_ts - enqueue_ts) * 1000.0
-                if q_wait_ms > max_q_wait_ms:
-                    max_q_wait_ms = q_wait_ms
+                if item is ingest_done_sentinel:
+                    break
+                if stop_event is not None and stop_event.is_set():
+                    break
 
-                if kind == "DISCARD":
-                    utterance_chunks.clear()
-                    max_q_wait_ms = 0.0
+                chunks, vosk_raw, vosk_words, vosk_ms, q_wait_snapshot, eos_ts, q_backlog = item
+                if not self._utterance_has_real_speech(chunks):
                     continue
 
-                if kind == "AUDIO":
-                    utterance_chunks.append(payload)
+                dictating = (
+                    self._is_dictating_fn is not None and self._is_dictating_fn()
+                )
+                decode_t0 = time.perf_counter()
+                backend_used = "vosk-offline"
+                raw_text: str | None = None
+                seg_meta: dict[str, float] = {}
+                used_word_results: list[dict] | None = None
 
-                elif kind == "END":
-                    chunks = utterance_chunks
-                    utterance_chunks = []
-                    q_wait_snapshot = max_q_wait_ms
-                    max_q_wait_ms = 0.0
-
-                    if not self._utterance_has_real_speech(chunks):
-                        continue
-
-                    dictating = (
-                        self._is_dictating_fn is not None and self._is_dictating_fn()
-                    )
-                    decode_t0 = time.perf_counter()
-                    backend_used = "vosk-offline"
-                    raw_text: str | None = None
-
-                    if self._groq_enabled():
-                        raw_text, st = self._transcribe_groq(chunks)
-                        if raw_text is not None:
-                            backend_used = f"groq:{self._cfg.groq_stt_model}"
-                        else:
-                            if self.diagnostics:
-                                print(f"↩️  Groq {st} — decoding locally via Vosk")
-                            raw_text = self._transcribe_offline_vosk(chunks, dictating)
+                if self._groq_enabled():
+                    if on_state_fn is not None:
+                        on_state_fn("processing")
+                    raw_text, st, seg_meta = self._transcribe_groq(chunks)
+                    if raw_text is not None:
+                        backend_used = f"groq:{self._cfg.groq_stt_model}"
+                        decode_ms = (time.perf_counter() - decode_t0) * 1000.0
                     else:
-                        raw_text = self._transcribe_offline_vosk(chunks, dictating)
-
-                    decode_ms = (time.perf_counter() - decode_t0) * 1000.0
-                    if not raw_text:
-                        continue
-
-                    now = time.time()
-                    if now - last_yield < self.cooldown:
-                        continue
-
-                    if dictating:
-                        if _DICTATION_EXIT_RE.match(raw_text.strip()):
-                            final_text = normalize_motionq_phrases(raw_text.strip().lower().rstrip(".!?"))
-                        else:
-                            final_text = wispr_cleanup_text(
-                                raw_text,
-                                session=self._session,
-                                use_llm=backend_used.startswith("groq:"),
+                        if self.diagnostics:
+                            print(f"↩️  Groq {st} — using incremental offline Vosk")
+                        raw_text = (
+                            normalize_motionq_phrases(vosk_raw)
+                            if (dictating and vosk_raw)
+                            else (
+                                self._offline_listener._resolve_command_utterance(
+                                    vosk_raw, word_results=vosk_words
+                                )[0]
+                                if vosk_raw
+                                else None
                             )
+                        )
+                        used_word_results = vosk_words
+                        decode_ms = vosk_ms
+                else:
+                    raw_text = (
+                        normalize_motionq_phrases(vosk_raw)
+                        if (dictating and vosk_raw)
+                        else (
+                            self._offline_listener._resolve_command_utterance(
+                                vosk_raw, word_results=vosk_words
+                            )[0]
+                            if vosk_raw
+                            else None
+                        )
+                    )
+                    used_word_results = vosk_words
+                    decode_ms = vosk_ms
+
+                if not raw_text:
+                    if vosk_raw and backend_used == "vosk-offline" and on_state_fn is not None:
+                        on_state_fn("unrecognized")
+                    continue
+
+                now = time.time()
+                if now - last_yield < self.cooldown:
+                    continue
+
+                if dictating:
+                    if _DICTATION_EXIT_RE.match(raw_text.strip()):
+                        final_text = normalize_motionq_phrases(
+                            raw_text.strip().lower().rstrip(".!?")
+                        )
                     else:
-                        final_text = normalize_conversational_command(raw_text)
+                        final_text = wispr_cleanup_text(
+                            raw_text,
+                            session=self._session,
+                            use_llm=backend_used.startswith("groq:"),
+                        )
+                else:
+                    final_text = normalize_conversational_command(raw_text)
 
-                    if not final_text:
+                if not final_text:
+                    continue
+
+                if not dictating:
+                    ok_mode, mode_conf = self._validate_standalone_mode(
+                        final_text,
+                        raw_text,
+                        backend_used,
+                        word_results=used_word_results,
+                        seg_meta=seg_meta,
+                    )
+                    if not ok_mode:
+                        print(f"🚫 Rejected uncertain mode word {final_text!r} (conf={mode_conf})")
+                        if on_state_fn is not None:
+                            on_state_fn("unrecognized")
                         continue
+                else:
+                    mode_conf = None
 
-                    self.last_metrics = {
-                        "eos_ts": float(payload) if payload else capture_ts,
-                        "decode_ms": decode_ms,
-                        "max_queue_wait_ms": q_wait_snapshot,
-                        "queue_backlog": self._audio_q.qsize(),
-                        "backend": backend_used,
-                    }
-                    last_yield = now
-                    print(f"🗣️  [{backend_used} | {decode_ms:.0f}ms] {final_text!r}")
-                    yield final_text
+                self.last_metrics = {
+                    "eos_ts": eos_ts,
+                    "decode_ms": decode_ms,
+                    "max_queue_wait_ms": q_wait_snapshot,
+                    "queue_backlog": q_backlog,
+                    "backend": backend_used,
+                }
+                self.last_utterance_meta = {
+                    "raw": raw_text,
+                    "final": final_text,
+                    "backend": backend_used,
+                    "conf": mode_conf,
+                    "decode_ms": decode_ms,
+                    "queue_backlog": q_backlog,
+                }
+                last_yield = now
+                print(
+                    f"🗣️  [{backend_used} | {decode_ms:.0f}ms | q_backlog={q_backlog}] "
+                    f"{final_text!r}"
+                )
+                yield final_text
         finally:
-            utterance_chunks.clear()
+            local_stop.set()
+            ingest_thread.join(timeout=1.5)
+            while not utterance_q.empty():
+                try:
+                    utterance_q.get_nowait()
+                except queue.Empty:
+                    break
             if self._offline_listener.ready:
                 self._offline_listener._clear_pending_command()
+
+        if ingest_error[0] is not None and not (stop_event is not None and stop_event.is_set()):
+            raise RuntimeError(
+                f"Audio ingestion terminated unexpectedly: {ingest_error[0]}"
+            ) from ingest_error[0]

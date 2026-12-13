@@ -221,6 +221,11 @@ COMMAND_PREFIXES = {
 
     # ── two-word fixed commands ───────────────────────────────────────────────
     "stop voice", "exit voice", "quit voice", "face control", "back to face",
+    "switch to eye", "switch to eye mode", "eye mode", "activate eye mode",
+    "switch to smile", "switch to smile mode", "smile mode", "activate smile mode",
+    "switch to head", "switch to head mode", "head mode", "activate head mode",
+    "switch to keyboard", "switch to keyboard mode", "keyboard mode", "activate keyboard mode",
+    "show captions", "hide captions", "show subtitles", "hide subtitles",
     "open keyboard", "virtual keyboard", "on screen keyboard",
     "stop dictating", "stop dictation", "exit dictation", "dictation mode",
     "read page", "read screen", "read this", "read aloud",
@@ -432,8 +437,12 @@ FIXED_COMPLETE_COMMANDS = COMMAND_PREFIXES - INCOMPLETE_PREFIXES
 
 # Ambiguous single words in PHONETIC_FIXES that should not override a pending phrase.
 AMBIGUOUS_SINGLE_FIX_SOURCES = {
-    "from", "i", "ai", "goal", "file", "past", "mike", "male",
+    "from", "goal", "file", "past", "mike", "male",
 }
+
+# Standalone single-word mode switches allowed ONLY with high token confidence
+# and never triggered inside longer sentences or converted from "i"/"ai".
+STANDALONE_MODE_WORDS = {"eye", "smile", "head", "keyboard"}
 
 
 def normalize_command_text(text: str) -> str:
@@ -814,6 +823,7 @@ class StrictListener(_AudioMixin):
         silence_timeout_sec: float = DEFAULT_SILENCE_TIMEOUT_SEC,
         diagnostics: bool = True,
         exact_phrases: dict[str, str] | None = None,
+        exact_phrase_thresholds: dict[str, float] | None = None,
     ):
         self.ready                = False
         self.cooldown             = cooldown
@@ -831,6 +841,15 @@ class StrictListener(_AudioMixin):
                 if normalize_command_text(k)
             }
             if exact_phrases
+            else {}
+        )
+        self._exact_phrase_thresholds = (
+            {
+                normalize_command_text(k): float(v)
+                for k, v in exact_phrase_thresholds.items()
+                if normalize_command_text(k)
+            }
+            if exact_phrase_thresholds
             else {}
         )
         base_grammar = list(grammar) if grammar is not None else list(STRICT_GRAMMAR)
@@ -851,9 +870,13 @@ class StrictListener(_AudioMixin):
 
         self._rec   = self._create_recognizer()
         self.ready  = True
+        phrase_info = ""
+        if self._exact_phrase_thresholds:
+            min_pt = min(self._exact_phrase_thresholds.values())
+            phrase_info = f", exact_phrase_conf>={min_pt:.2f}"
         print(
             f"✅ StrictListener ready (model='{self.model_name}', "
-            f"conf>={self.confidence_threshold:.2f}, block={self._blocksize}, "
+            f"conf>={self.confidence_threshold:.2f}{phrase_info}, block={self._blocksize}, "
             f"silence={int(self._silence_timeout * 1000 / SAMPLE_RATE)}ms) "
             f"— grammar: {sorted(self._valid)}"
         )
@@ -870,13 +893,26 @@ class StrictListener(_AudioMixin):
             else:
                 self._rec = self._create_recognizer()
 
+    @staticmethod
+    def _format_token_confs(word_results: list[dict] | None) -> str:
+        if not word_results:
+            return ""
+        parts = []
+        for w in word_results:
+            word = str(w.get("word", "")).strip()
+            if "conf" in w:
+                parts.append(f"{word}:{float(w['conf']):.2f}")
+            elif word:
+                parts.append(word)
+        return f" tokens=[{', '.join(parts)}]" if parts else ""
+
     def _evaluate_mode_candidate(self, text: str, word_results: list[dict], had_speech: bool):
         """
         Validate a completed mode/wake utterance against strict rules:
           1. VAD detected active speech frames.
           2. Exact configured multi-word phrase (if in exact_phrases) OR exact
              single normalized command word (reject other multi-word & [unk]).
-          3. Word confidence meets confidence_threshold when available.
+          3. Word confidence meets phrase-specific or listener confidence_threshold.
         Returns (accepted_word_or_None, conf_or_None, rejection_reason).
         """
         if not had_speech:
@@ -888,6 +924,9 @@ class StrictListener(_AudioMixin):
 
         if normalized in self._exact_phrases:
             expected_words = normalized.split()
+            phrase_threshold = self._exact_phrase_thresholds.get(
+                normalized, self.confidence_threshold
+            )
             conf = None
             if word_results:
                 got_words = [str(w.get("word", "")).strip().lower() for w in word_results]
@@ -896,8 +935,8 @@ class StrictListener(_AudioMixin):
                 confs = [float(w["conf"]) for w in word_results if "conf" in w]
                 if confs:
                     conf = min(confs)
-                    if conf < self.confidence_threshold:
-                        return None, conf, f"low confidence ({conf:.2f} < {self.confidence_threshold:.2f})"
+                    if conf < phrase_threshold:
+                        return None, conf, f"low confidence ({conf:.2f} < {phrase_threshold:.2f})"
             return self._exact_phrases[normalized], conf, ""
 
         words = normalized.split()
@@ -957,6 +996,7 @@ class StrictListener(_AudioMixin):
                 decode_t0 = time.perf_counter()
                 text, word_results = self._finalize_utterance()
                 candidate, conf, reason = self._evaluate_mode_candidate(text, word_results, had_speech)
+                tokens_str = self._format_token_confs(word_results)
                 decode_done_ts = time.perf_counter()
                 had_speech = False
                 q_wait_snapshot = max_q_wait_ms
@@ -965,13 +1005,13 @@ class StrictListener(_AudioMixin):
                 if not candidate:
                     if text and self.diagnostics:
                         conf_str = f"{conf:.2f}" if conf is not None else "N/A"
-                        print(f"🚫 Rejected mode [{reason}] text={text!r} conf={conf_str}")
+                        print(f"🚫 Rejected mode [{reason}] text={text!r} conf={conf_str}{tokens_str}")
                     continue
 
                 now = time.time()
                 if now - last_yield < self.cooldown:
                     if self.diagnostics:
-                        print(f"⏳ Debounced mode '{candidate.upper()}' (cooldown)")
+                        print(f"⏳ Debounced mode '{candidate.upper()}' (cooldown){tokens_str}")
                     continue
 
                 if stop_event is not None and stop_event.is_set():
@@ -982,10 +1022,18 @@ class StrictListener(_AudioMixin):
                     "decode_ms": (decode_done_ts - decode_t0) * 1000.0,
                     "max_queue_wait_ms": q_wait_snapshot,
                     "queue_backlog": self._audio_q.qsize(),
+                    "token_confs": [
+                        {
+                            "word": str(w.get("word", "")).strip(),
+                            "conf": float(w["conf"]),
+                        }
+                        for w in (word_results or [])
+                        if "conf" in w
+                    ],
                 }
                 last_yield = now
                 conf_str = f"{conf:.2f}" if conf is not None else "N/A"
-                print(f"✅ MODE ACCEPTED: {candidate.upper()} (conf={conf_str})")
+                print(f"✅ MODE ACCEPTED: {candidate.upper()} (conf={conf_str}{tokens_str})")
                 self.mark_dispatched(f"MODE:{candidate.upper()}")
                 yield candidate
 
@@ -1069,6 +1117,7 @@ class SmartListener(_AudioMixin):
             return
 
         self._rec  = KaldiRecognizer(self._model, SAMPLE_RATE)
+        self._rec.SetWords(True)
         # Warm up decoder buffers on silent PCM so the first spoken command isn't delayed.
         self._rec.AcceptWaveform(b"\x00" * (self._blocksize * 2))
         if hasattr(self._rec, "Reset"):
@@ -1086,6 +1135,7 @@ class SmartListener(_AudioMixin):
                 self._rec.Reset()
             else:
                 self._rec = KaldiRecognizer(self._model, SAMPLE_RATE)
+                self._rec.SetWords(True)
 
     def _fuzzy_correct(self, text: str) -> str:
         """
@@ -1247,7 +1297,10 @@ class SmartListener(_AudioMixin):
         return None, None
 
     def _resolve_command_utterance(
-        self, raw_text: str, utterance_start_ts: float = 0.0
+        self,
+        raw_text: str,
+        utterance_start_ts: float = 0.0,
+        word_results: list[dict] | None = None,
     ) -> tuple[str | None, bool]:
         """
         Resolve one finalized non-dictation utterance, holding incomplete prefixes
@@ -1260,6 +1313,26 @@ class SmartListener(_AudioMixin):
             return None, False
 
         if self._pending_command is None:
+            if raw_norm in STANDALONE_MODE_WORDS:
+                if word_results:
+                    if (
+                        len(word_results) != 1
+                        or str(word_results[0].get("word", "")).strip().lower() != raw_norm
+                    ):
+                        print(f"🚫 Rejected mode word (token mismatch): {raw_norm!r}")
+                        self._record_utterance(raw_norm, "ignored_mode_mismatch", merged=False, dispatched=None)
+                        return None, False
+                    if "conf" in word_results[0]:
+                        conf = float(word_results[0]["conf"])
+                        if conf < DEFAULT_MODE_CONFIDENCE:
+                            print(
+                                f"🚫 Rejected low-confidence mode word '{raw_norm}' "
+                                f"(conf={conf:.2f} < {DEFAULT_MODE_CONFIDENCE:.2f})"
+                            )
+                            self._record_utterance(raw_norm, "ignored_low_conf_mode", merged=False, dispatched=None)
+                            return None, False
+                return raw_norm, False
+
             cmd = _apply_phonetic_fixes(raw_norm)
             if not self._is_valid(cmd):
                 print(f"🚫 Ignored (no prefix match): '{cmd}'")
@@ -1372,7 +1445,7 @@ class SmartListener(_AudioMixin):
         print(f"✅ COMMAND: '{text}'")
         return text
 
-    def listen(self, stop_event=None, calibrate_first: bool = True):
+    def listen(self, stop_event=None, calibrate_first: bool = True, on_partial_fn=None):
         if not self.ready:
             return
         if stop_event is not None and stop_event.is_set():
@@ -1388,6 +1461,7 @@ class SmartListener(_AudioMixin):
         last_yield_ref = [0.0]
         max_q_wait_ms = 0.0
         utterance_start_ts = 0.0
+        last_partial = ""
 
         print("🔊 Listening for voice commands …\n")
 
@@ -1447,6 +1521,7 @@ class SmartListener(_AudioMixin):
                     self._clear_pending_command()
                     max_q_wait_ms = 0.0
                     utterance_start_ts = 0.0
+                    last_partial = ""
                     continue
 
                 if kind == "AUDIO":
@@ -1454,10 +1529,19 @@ class SmartListener(_AudioMixin):
                         utterance_start_ts = capture_ts
                         self._expire_pending_if_needed(utterance_start_ts)
                     self._consume_audio_pcm(payload)
+                    if on_partial_fn is not None:
+                        try:
+                            pt = json.loads(self._rec.PartialResult()).get("partial", "").strip()
+                            if pt and pt != last_partial:
+                                last_partial = pt
+                                on_partial_fn(pt)
+                        except Exception:
+                            pass
 
                 elif kind == "END":
+                    last_partial = ""
                     decode_t0 = time.perf_counter()
-                    raw_text, _ = self._finalize_utterance()
+                    raw_text, word_results = self._finalize_utterance()
                     decode_done_ts = time.perf_counter()
                     start_ts_snapshot = utterance_start_ts or capture_ts
                     utterance_start_ts = 0.0
@@ -1545,7 +1629,9 @@ class SmartListener(_AudioMixin):
                                     yield flushed_s
                             continue
 
-                    resolved, was_merged = self._resolve_command_utterance(raw_text, start_ts_snapshot)
+                    resolved, was_merged = self._resolve_command_utterance(
+                        raw_text, start_ts_snapshot, word_results=word_results
+                    )
                     if not resolved:
                         continue
 
@@ -1653,13 +1739,31 @@ PHONETIC_FIXES = {
     "notion":       "notion",
     "fig ma":       "figma",
 
-    # Modes
-    "i":            "eye",
-    "ai":           "eye",
-    "smile mode":   "smile",
-    "head mode":    "head",
+    # Mode switching & Indian-English voice phrasing fixes
+    # NOTE: Do NOT map standalone "i" or "ai" to "eye" (prevents false switches).
+    "stop points":  "stop voice",
+    "stop boys":    "stop voice",
+    "stop wise":    "stop voice",
+    "stop twice":   "stop voice",
+    "stop choice":  "stop voice",
+    "stop voice mode": "stop voice",
+    "exit points":  "exit voice",
+    "exit boys":    "exit voice",
+    "quit points":  "quit voice",
+    "switch to i":  "switch to eye",
+    "switch to high": "switch to eye",
+    "switch to had": "switch to head",
+    "switch to hat": "switch to head",
+    "switch to hit": "switch to head",
+    "switch to small": "switch to smile",
+    "switch to virtual keyboard": "switch to keyboard",
+    "switch to visual keyboard": "switch to keyboard",
+    "show caption": "show captions",
+    "hide caption": "hide captions",
+    "smile mode":   "smile mode",
+    "head mode":    "head mode",
     "voice mode":   "voice",
-    "keyboard mode":"keyboard",
+    "keyboard mode":"keyboard mode",
 }
 
 

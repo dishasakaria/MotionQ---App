@@ -134,6 +134,16 @@ except ImportError:
     WindowsAppLauncher = None
     WindowsUIController = None
 
+CAPTIONS_AVAILABLE = False
+try:
+    from voice_captions import VoiceCaptionOverlay, format_caption_sentence
+    CAPTIONS_AVAILABLE = True
+except ImportError:
+    VoiceCaptionOverlay = None
+
+    def format_caption_sentence(text: str) -> str:
+        return (text or "").strip()
+
     
 # OCR for smart-click and screen reader
 try:
@@ -278,8 +288,54 @@ def _save_macros():
 _load_macros()
 
 
+STANDALONE_MODE_RETURN = {
+    "eye": "MODE:EYE",
+    "smile": "MODE:SMILE",
+    "head": "MODE:HEAD",
+    "keyboard": "MODE:KEYBOARD",
+}
+STANDALONE_MODE_MIN_CONFIDENCE = 0.70
+
+EXPLICIT_MODE_PHRASES = {
+    "switch to eye": "MODE:EYE",
+    "switch to eye mode": "MODE:EYE",
+    "eye mode": "MODE:EYE",
+    "activate eye mode": "MODE:EYE",
+    "go to eye mode": "MODE:EYE",
+    "switch to smile": "MODE:SMILE",
+    "switch to smile mode": "MODE:SMILE",
+    "smile mode": "MODE:SMILE",
+    "activate smile mode": "MODE:SMILE",
+    "go to smile mode": "MODE:SMILE",
+    "switch to head": "MODE:HEAD",
+    "switch to head mode": "MODE:HEAD",
+    "head mode": "MODE:HEAD",
+    "activate head mode": "MODE:HEAD",
+    "go to head mode": "MODE:HEAD",
+    "switch to keyboard": "MODE:KEYBOARD",
+    "switch to keyboard mode": "MODE:KEYBOARD",
+    "keyboard mode": "MODE:KEYBOARD",
+    "activate keyboard mode": "MODE:KEYBOARD",
+    "go to keyboard mode": "MODE:KEYBOARD",
+}
+
+MODE_RETURN_LABELS = {
+    "MODE:EYE": "EYE",
+    "MODE:SMILE": "SMILE",
+    "MODE:HEAD": "HEAD",
+    "MODE:KEYBOARD": "KEYBOARD",
+    "KEYBOARD": "KEYBOARD",
+}
+
+
 class VoiceCommandController:
-    def __init__(self, cap=None, allow_online_fallback: bool = False, diagnostics: bool = True):
+    def __init__(
+        self,
+        cap=None,
+        allow_online_fallback: bool = False,
+        diagnostics: bool = True,
+        captions=None,
+    ):
         self.cap = cap
         self.running = False
         self.dictate_mode = False
@@ -294,6 +350,17 @@ class VoiceCommandController:
         self._pending_command: str | None = None
         self._pending_deadline: float = 0.0
         self._pending_timeout_sec: float = 2.5
+
+        if captions is not None:
+            self._captions = captions
+            self._owns_captions = False
+        elif CAPTIONS_AVAILABLE and VoiceCaptionOverlay is not None:
+            self._captions = VoiceCaptionOverlay(enabled=True)
+            self._owns_captions = True
+        else:
+            self._captions = None
+            self._owns_captions = False
+        self._last_action_label: str = ""
 
         self._timer_thread = None
         self._is_windows = os.name == 'nt'
@@ -320,6 +387,41 @@ class VoiceCommandController:
     # TTS
     # ══════════════════════════════════════════════════════════════════════
 
+    def _set_action_label(self, label: str):
+        cleaned = " ".join((label or "").strip().rstrip(".").split())
+        if cleaned:
+            self._last_action_label = cleaned
+
+    def _resolve_mode_switch_command(self, t: str, raw_input: str) -> str | None:
+        """
+        Return explicit mode token ('MODE:EYE', 'MODE:SMILE', 'MODE:HEAD',
+        'MODE:KEYBOARD') only for explicit switch commands or confident
+        standalone single-word mode utterances. Never triggers inside longer
+        sentences or from low-confidence misrecognitions such as 'i' -> 'eye'.
+        """
+        if t in EXPLICIT_MODE_PHRASES:
+            return EXPLICIT_MODE_PHRASES[t]
+
+        if t not in STANDALONE_MODE_RETURN:
+            return None
+
+        raw_norm = normalize_command_text(raw_input)
+        if raw_norm != t:
+            print(f"🚫 Rejected standalone mode switch: raw='{raw_norm}' != '{t}'")
+            return None
+
+        if self._active_listener is not None:
+            meta = getattr(self._active_listener, "last_utterance_meta", None) or {}
+            conf = meta.get("conf")
+            if conf is not None and conf < STANDALONE_MODE_MIN_CONFIDENCE:
+                print(
+                    f"🚫 Rejected low-confidence mode switch '{t}' "
+                    f"(conf={conf:.2f} < {STANDALONE_MODE_MIN_CONFIDENCE:.2f})"
+                )
+                return None
+
+        return STANDALONE_MODE_RETURN[t]
+
     def is_mic_suppressed(self) -> bool:
         """True while TTS is speaking or within the short post-TTS echo window."""
         return self._is_speaking or (
@@ -328,6 +430,9 @@ class VoiceCommandController:
 
     def speak(self, text: str):
         print(f"🔊 {text}")
+        if text and "command not recognised" not in text.lower():
+            if not self._last_action_label:
+                self._set_action_label(text)
         if not TTS_AVAILABLE:
             return
 
@@ -426,9 +531,11 @@ class VoiceCommandController:
                 'KEYBOARD'     → switch to virtual keyboard
         """
         raw_input = (text or "").strip()
+        self._last_action_label = ""
         if is_stop_motionq_phrase(raw_input):
             self._pending_command = None
             self.dictate_mode = False
+            self._set_action_label("Stopping MotionQ")
             self.speak("Stopping MotionQ.")
             return 'STOP_MOTIONQ'
 
@@ -438,20 +545,44 @@ class VoiceCommandController:
             if any(k in t_dict for k in ["stop voice", "exit voice", "quit voice",
                                            "face control", "back to face"]):
                 self.dictate_mode = False
+                self._set_action_label("Returning to face control")
                 self.speak("Switching back to face control.")
                 return 'EXIT'
+            t_dict_conv = normalize_conversational_command(raw_input)
+            if t_dict_conv in EXPLICIT_MODE_PHRASES:
+                mode_ret = EXPLICIT_MODE_PHRASES[t_dict_conv]
+                self.dictate_mode = False
+                label = MODE_RETURN_LABELS[mode_ret].lower()
+                self._set_action_label(f"Switching to {label} mode")
+                self.speak(f"Switching to {label} mode.")
+                return mode_ret
+            if t_dict_conv in ("show captions", "show subtitles"):
+                self._set_action_label("Live captions enabled")
+                if self._captions is not None:
+                    self._captions.show()
+                self.speak("Captions shown.")
+                return True
+            if t_dict_conv in ("hide captions", "hide subtitles"):
+                self._set_action_label("Live captions hidden")
+                self.speak("Captions hidden.")
+                if self._captions is not None:
+                    self._captions.hide()
+                return True
             if "stop dictating" in t_dict or "stop dictation" in t_dict or "exit dictation" in t_dict:
                 self.dictate_mode = False
+                self._set_action_label("Dictation off")
                 print("\n🟢 [DICTATION OFF] Voice commands active.\n")
                 self.speak("Dictation off. Voice commands active.")
                 return True
             if "dictate" in t_dict or "dictation mode" in t_dict:
                 self.dictate_mode = False
+                self._set_action_label("Dictation off")
                 print("\n🟢 [DICTATION OFF] Voice commands active.\n")
                 self.speak("Dictation mode off. Voice commands active.")
                 return True
             formatted = _deterministic_cleanup(raw_input) if "\n" not in raw_input else raw_input
             print(f"📝 [DICTATION ACTIVE — say 'stop dictation' to exit] Typing: '{formatted}'")
+            self._set_action_label("Typing dictated text")
             self._type_text(formatted)
             return True
 
@@ -501,10 +632,28 @@ class VoiceCommandController:
         if is_incomplete_command(t):
             self._pending_command = t
             self._pending_deadline = now_mono + self._pending_timeout_sec
+            self._set_action_label(f"Waiting to complete: {t}")
             print(
                 f"⏳ Holding incomplete command: '{t}' "
                 f"(waiting up to {self._pending_timeout_sec:.1f}s for continuation)"
             )
+            return True
+
+        # ── Live voice caption overlay controls ─────────────────────────────
+        if t in ("show captions", "show subtitles"):
+            self._pending_command = None
+            self._set_action_label("Live captions shown")
+            if self._captions is not None:
+                self._captions.show()
+            self.speak("Captions shown.")
+            return True
+
+        if t in ("hide captions", "hide subtitles"):
+            self._pending_command = None
+            self._set_action_label("Live captions hidden")
+            self.speak("Captions hidden.")
+            if self._captions is not None:
+                self._captions.hide()
             return True
 
         # ── Exit voice mode ────────────────────────────────────────────────
@@ -512,12 +661,24 @@ class VoiceCommandController:
                                   "face control", "back to face"]):
             self._pending_command = None
             self.dictate_mode = False
+            self._set_action_label("Returning to face control")
             self.speak("Switching back to face control.")
             return 'EXIT'
+
+        # ── Direct voice-to-mode switching (EYE / SMILE / HEAD / KEYBOARD) ──
+        mode_switch = self._resolve_mode_switch_command(t, raw_input)
+        if mode_switch is not None:
+            self._pending_command = None
+            self.dictate_mode = False
+            mode_label = MODE_RETURN_LABELS[mode_switch].lower()
+            self._set_action_label(f"Switching to {mode_label} mode")
+            self.speak(f"Switching to {mode_label} mode.")
+            return mode_switch
 
         # ── Open on-screen keyboard ────────────────────────────────────────
         if "open keyboard" in t or "virtual keyboard" in t or "on screen keyboard" in t:
             self._pending_command = None
+            self._set_action_label("Opening virtual keyboard")
             self.speak("Opening virtual keyboard.")
             return 'KEYBOARD'
 
@@ -1568,7 +1729,7 @@ class VoiceCommandController:
             return False
 
         self._ai_resolving = True
-        handled_any = False
+        handled_any: bool | str = False
         try:
             for act in actions:
                 cmd = act.get("cmd", "").strip()
@@ -1576,6 +1737,11 @@ class VoiceCommandController:
                     continue
                 print(f"🧠 [Natural Intent] → '{cmd}'")
                 res = self.execute(cmd, allow_ai=False)
+                if isinstance(res, str) and (
+                    res in ("EXIT", "STOP_MOTIONQ", "KEYBOARD")
+                    or res.startswith("MODE:")
+                ):
+                    return res
                 if res:
                     handled_any = True
                 if len(actions) > 1:
@@ -2023,13 +2189,21 @@ class VoiceCommandController:
 
     def run(self, stop_flag=None):
         """
-        Blocking loop. Exits when stop_flag is set or user says 'stop voice'.
-        Returns 'KEYBOARD' if user asked to open the virtual keyboard.
+        Blocking loop. Exits when stop_flag is set, user says 'stop voice',
+        'stop motionq', or a mode-switch phrase ('switch to eye', etc.).
+        Returns 'STOP_MOTIONQ', 'KEYBOARD', or 'MODE:EYE'/'MODE:SMILE'/'MODE:HEAD'/'MODE:KEYBOARD'.
         """
         if stop_flag is None:
             stop_flag = threading.Event()
 
         self.running = True
+        if self._captions is not None:
+            try:
+                self._captions.start()
+                self._captions.show_listening(processing=False)
+            except Exception as e:
+                print(f"⚠️ Voice captions init error: {e}")
+
         self.speak(
             "Voice command mode active. Say help for commands, "
             "or stop voice to return to face control."
@@ -2039,9 +2213,29 @@ class VoiceCommandController:
         print("=" * 55)
         print("   Say any command. 'stop voice' to exit.\n")
 
+        def _on_partial(partial_text: str):
+            if self._captions is not None and not self.is_mic_suppressed():
+                self._captions.show_partial(partial_text)
+
+        def _on_state(state_name: str):
+            if self._captions is None or self.is_mic_suppressed():
+                return
+            if state_name == "listening_speech":
+                self._captions.show_listening(processing=False)
+            elif state_name == "processing":
+                self._captions.show_listening(processing=True)
+            elif state_name == "unrecognized":
+                self._captions.show_unrecognized()
+
         result = None
         try:
-            with contextlib.closing(self._build_recognizer(stop_flag)) as recognizer_gen:
+            with contextlib.closing(
+                self._build_recognizer(
+                    stop_flag,
+                    on_partial_fn=_on_partial,
+                    on_state_fn=_on_state,
+                )
+            ) as recognizer_gen:
                 for text in recognizer_gen:
                     if stop_flag.is_set():
                         break
@@ -2049,16 +2243,45 @@ class VoiceCommandController:
                         continue
                     if self._active_listener is not None:
                         self._active_listener.mark_dispatched(f"CMD:{text}")
+                    if self._captions is not None:
+                        heard_display = (
+                            text
+                            if self.dictate_mode
+                            else (normalize_conversational_command(text) or text)
+                        )
+                        self._captions.show_heard(heard_display)
+
                     cmd_result = self.execute(text)
+                    if cmd_result in MODE_RETURN_LABELS:
+                        mode_label = MODE_RETURN_LABELS[cmd_result]
+                        if self._captions is not None:
+                            self._captions.show_transition(f"{mode_label} mode")
+                            time.sleep(0.28)
+                        result = cmd_result
+                        break
                     if cmd_result == 'EXIT':
+                        if self._captions is not None:
+                            self._captions.show_transition("mode selector")
+                            time.sleep(0.22)
                         break
                     if cmd_result == 'STOP_MOTIONQ':
+                        if self._captions is not None:
+                            self._captions.show_executing("Stopping MotionQ...")
+                            time.sleep(0.22)
                         result = 'STOP_MOTIONQ'
                         break
-                    if cmd_result == 'KEYBOARD':
-                        result = 'KEYBOARD'
-                        break
+                    if cmd_result is True:
+                        if self._captions is not None:
+                            fallback_lbl = format_caption_sentence(
+                                normalize_conversational_command(text) or text
+                            )
+                            action_lbl = self._last_action_label or fallback_lbl
+                            if not action_lbl.endswith("..."):
+                                action_lbl = f"{action_lbl}..."
+                            self._captions.show_executing(action_lbl)
                     if cmd_result is False:
+                        if self._captions is not None:
+                            self._captions.show_unrecognized()
                         now = time.time()
                         if not hasattr(self, '_last_unrecog') or now - self._last_unrecog > 4:
                             self.speak("Command not recognised. Say help for options.")
@@ -2071,6 +2294,14 @@ class VoiceCommandController:
             self.dictate_mode = False
             self._pending_command = None
             self._active_listener = None
+            if self._captions is not None:
+                try:
+                    if self._owns_captions:
+                        self._captions.shutdown()
+                    else:
+                        self._captions.hide()
+                except Exception:
+                    pass
             if self._overlay is not None:
                 try:
                     self._overlay.shutdown()
@@ -2089,7 +2320,7 @@ class VoiceCommandController:
     # Speech recognition back-ends
     # ══════════════════════════════════════════════════════════════════════
 
-    def _build_recognizer(self, stop_flag=None):
+    def _build_recognizer(self, stop_flag=None, on_partial_fn=None, on_state_fn=None):
         if WISPR_VOICE_AVAILABLE and WisprGroqListener is not None:
             listener = WisprGroqListener(
                 cooldown=0.25,
@@ -2099,7 +2330,13 @@ class VoiceCommandController:
             )
             if listener.ready:
                 self._active_listener = listener
-                with contextlib.closing(listener.listen(stop_event=stop_flag)) as stream_gen:
+                with contextlib.closing(
+                    listener.listen(
+                        stop_event=stop_flag,
+                        on_partial_fn=on_partial_fn,
+                        on_state_fn=on_state_fn,
+                    )
+                ) as stream_gen:
                     for text in stream_gen:
                         if stop_flag is not None and stop_flag.is_set():
                             break
@@ -2117,7 +2354,12 @@ class VoiceCommandController:
             )
             if listener.ready:
                 self._active_listener = listener
-                with contextlib.closing(listener.listen(stop_event=stop_flag)) as stream_gen:
+                with contextlib.closing(
+                    listener.listen(
+                        stop_event=stop_flag,
+                        on_partial_fn=on_partial_fn,
+                    )
+                ) as stream_gen:
                     for text in stream_gen:
                         if stop_flag is not None and stop_flag.is_set():
                             break

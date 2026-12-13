@@ -125,6 +125,7 @@ hiddenimports = [
     "pytesseract",
     "PIL",
     "PIL.Image",
+    "voice_captions",
 ]
 
 
