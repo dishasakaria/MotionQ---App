@@ -75,10 +75,9 @@ for folder in ("voice", "actions"):
     if os.path.isdir(source):
         datas.append((source, folder))
 
-for filename in ("calibration_data.json", "calibration_data"):
-    source = os.path.join(ROOT, filename)
-    if os.path.isfile(source):
-        datas.append((source, "."))
+# Note: local calibration_data.json is intentionally NOT bundled here so end users
+# calibrate their own face; an empty '{}' calibration_data.json is generated below
+# in _build_work_dir without modifying the developer's local calibration file.
 
 binaries = []
 hiddenimports = [
@@ -86,6 +85,8 @@ hiddenimports = [
     "cv2",
     "numpy",
     "mediapipe",
+    "mediapipe.solutions",
+    "mediapipe.solutions.face_mesh",
     "pyautogui",
     "pyscreeze",
     "pymsgbox",
@@ -101,6 +102,9 @@ hiddenimports = [
     "_sounddevice_data",
     "_cffi_backend",
     # Used directly or dynamically by the application.
+    "cloud_stt",
+    "requests",
+    "certifi",
     "vosk",
     "speech_recognition",
     "pyttsx3",
@@ -154,6 +158,30 @@ def _collect_verified_package(module_name, pip_name=None, required=True):
     return collect_all(module_name)
 
 
+def _verify_mediapipe_solutions():
+    """Ensure build uses MediaPipe <= 0.10.21 with legacy mp.solutions.face_mesh API."""
+    import mediapipe as _mp
+
+    ver_str = getattr(_mp, "__version__", "")
+    parts = []
+    for token in ver_str.split(".")[:3]:
+        digits = "".join(ch for ch in token if ch.isdigit())
+        parts.append(int(digits) if digits else 0)
+    while len(parts) < 3:
+        parts.append(0)
+    ver_tuple = tuple(parts)
+
+    has_face_mesh = hasattr(_mp, "solutions") and hasattr(_mp.solutions, "face_mesh")
+    if not has_face_mesh or ver_tuple > (0, 10, 21):
+        raise RuntimeError(
+            f"Incompatible mediapipe version '{ver_str}' in build Python '{sys.executable}'. "
+            "MotionQ requires mediapipe<=0.10.21 with mediapipe.solutions.face_mesh "
+            "(removed in 0.10.30+). Install compatible pins with:\n"
+            f"  \"{sys.executable}\" -m pip install -r requirements.txt"
+        )
+    print(f"[MotionQ build] Verified mediapipe=={ver_str} (solutions.face_mesh present)")
+
+
 # Verify and collect package data, DLLs, and hidden submodules.
 # Note: PyInstaller's collect_all() returns empty tuples without raising when a
 # package is absent, so we explicitly verify importability above.
@@ -171,6 +199,8 @@ required_packages = (
     ("pygetwindow", "PyGetWindow"),
     ("pytesseract", "pytesseract"),
     ("PIL", "Pillow"),
+    ("requests", "requests"),
+    ("certifi", "certifi"),
 )
 for module_name, pip_name in required_packages:
     package_datas, package_binaries, package_hidden = _collect_verified_package(
@@ -179,6 +209,8 @@ for module_name, pip_name in required_packages:
     datas += package_datas
     binaries += package_binaries
     hiddenimports += package_hidden
+
+_verify_mediapipe_solutions()
 
 optional_packages = (
     ("soundfile", "soundfile"),
@@ -190,6 +222,8 @@ for module_name, pip_name in optional_packages:
     datas += package_datas
     binaries += package_binaries
     hiddenimports += package_hidden
+
+_verify_mediapipe_solutions()
 
 # sounddevice is a single Python module. Its Windows PortAudio DLLs live in
 # the separate _sounddevice_data package, so add them explicitly. The target
@@ -233,6 +267,11 @@ except Exception:
     _build_work_dir = os.path.join(ROOT, "build")
 
 os.makedirs(_build_work_dir, exist_ok=True)
+_empty_cal_path = os.path.join(_build_work_dir, "calibration_data.json")
+with open(_empty_cal_path, "w", encoding="utf-8") as _cal_f:
+    _cal_f.write("{}\n")
+datas.append((os.path.abspath(_empty_cal_path), "."))
+
 _cal_rthook_path = os.path.join(_build_work_dir, "rthook_motionq_paths.py")
 with open(_cal_rthook_path, "w", encoding="utf-8") as _rh_f:
     _rh_f.write(

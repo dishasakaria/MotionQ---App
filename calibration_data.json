@@ -1,9 +1,9 @@
 {
   "smile": {
-    "neutral_intensity": 60.96567327515614,
-    "smile_threshold": 8.0
+    "neutral_intensity": 54.28474858934384,
+    "smile_threshold": 11.783465887504017
   },
   "head": {
-    "neutral_y": 324.6630434782609
+    "neutral_y": 331.5217391304348
   }
 }

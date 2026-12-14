@@ -93,10 +93,48 @@ except ImportError as e:
 
     
 # OCR for smart-click and screen reader
+def _find_bundled_tesseract() -> str | None:
+    """Locate bundled or installed tesseract.exe (matches MotionQ.iss layout)."""
+    import sys
+    from pathlib import Path
+
+    candidates = []
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        # Installed Inno Setup layout: {app}\MotionQ\MotionQ.exe & {app}\Tesseract-OCR\tesseract.exe
+        candidates.append(exe_dir.parent / "Tesseract-OCR" / "tesseract.exe")
+        candidates.append(exe_dir / "Tesseract-OCR" / "tesseract.exe")
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "Tesseract-OCR" / "tesseract.exe")
+    here = Path(__file__).resolve().parent
+    candidates.append(here / "Tesseract-OCR" / "tesseract.exe")
+    pf = os.environ.get("ProgramFiles")
+    if pf:
+        candidates.append(Path(pf) / "Tesseract-OCR" / "tesseract.exe")
+
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
+def _configure_tesseract_cmd() -> str | None:
+    """Point pytesseract.pytesseract.tesseract_cmd to bundled tesseract.exe if found."""
+    tess_path = _find_bundled_tesseract()
+    if tess_path and OCR_AVAILABLE:
+        pytesseract.pytesseract.tesseract_cmd = tess_path
+        tessdata_dir = os.path.join(os.path.dirname(tess_path), "tessdata")
+        if os.path.isdir(tessdata_dir):
+            os.environ.setdefault("TESSDATA_PREFIX", tessdata_dir)
+    return tess_path
+
+
 try:
     import pytesseract
     from PIL import Image
     OCR_AVAILABLE = True
+    _configure_tesseract_cmd()
 except ImportError:
     OCR_AVAILABLE = False
     print("⚠️  pytesseract / Pillow not installed — smart click & screen reader disabled")
@@ -240,6 +278,7 @@ class VoiceCommandController:
         self.cap = cap
         self.running = False
         self.dictate_mode = False
+        self._dictation_has_typed = False
         self.allow_online_fallback = bool(allow_online_fallback)
         self.diagnostics = bool(diagnostics)
 
@@ -253,6 +292,9 @@ class VoiceCommandController:
         self._pending_timeout_sec: float = 2.5
 
         self._timer_thread = None
+        self._power_cancel_event: threading.Event | None = None
+        self._power_thread: threading.Thread | None = None
+        self._power_action: str | None = None
         self._is_windows = os.name == 'nt'
         self._is_linux   = (hasattr(os, 'uname') and os.uname().sysname == 'Linux')
 
@@ -342,9 +384,52 @@ class VoiceCommandController:
             pyautogui.hotkey(*keys)
 
     def _type_text(self, text: str):
-        if PYAUTOGUI_AVAILABLE:
-            pyautogui.typewrite(text, interval=0.04)
-        self.speak(f"Typed: {text}")
+        self._send_keystrokes(text, interval=0.02)
+        self.speak("Typed.")
+
+    def _send_keystrokes(self, text: str, interval: float = 0.015):
+        """Send text reliably without dropping characters in Windows 11 apps."""
+        if not text:
+            return
+        # Test-double hook: fake _kb_ctrl objects without pynput.Controller.press
+        if self._kb_ctrl is not None and not hasattr(self._kb_ctrl, "press"):
+            self._kb_ctrl.type(text)
+            return
+        if PYAUTOGUI_AVAILABLE and text.isascii():
+            writer = getattr(pyautogui, "write", None) or getattr(pyautogui, "typewrite", None)
+            if writer is not None:
+                writer(text, interval=interval)
+                return
+        try:
+            import pyperclip
+            if PYAUTOGUI_AVAILABLE:
+                pyperclip.copy(text)
+                pyautogui.hotkey("ctrl", "v")
+                return
+        except Exception:
+            pass
+        if self._kb_ctrl is not None:
+            for ch in text:
+                self._kb_ctrl.type(ch)
+                time.sleep(interval)
+        elif PYAUTOGUI_AVAILABLE:
+            writer = getattr(pyautogui, "write", None) or getattr(pyautogui, "typewrite", None)
+            if writer is not None:
+                writer(text, interval=interval)
+
+    def _type_dictation(self, text: str):
+        """Type dictated text verbatim, inserting a space between consecutive utterances."""
+        raw = (text or "").strip()
+        if not raw:
+            return
+        to_type = (
+            (" " + raw)
+            if (self._dictation_has_typed and not raw.startswith((" ", ".", ",", "!", "?", ";", ":")))
+            else raw
+        )
+        self._send_keystrokes(to_type, interval=0.015)
+        self._dictation_has_typed = True
+        print(f"📝 [DICTATION] Typed: {to_type!r}")
 
     # ══════════════════════════════════════════════════════════════════════
     # Main command dispatcher
@@ -365,23 +450,44 @@ class VoiceCommandController:
         # ── While dictating: exit/dictation triggers run directly; all else types ─
         if self.dictate_mode:
             self._pending_command = None
+            if any(k in t for k in ["quit motion", "exit motion"]):
+                self.dictate_mode = False
+                self._dictation_has_typed = False
+                self._cancel_power_action(quiet=True)
+                self.speak("Closing MotionQ.")
+                return 'QUIT_MOTION'
             if any(k in t for k in ["stop voice", "exit voice", "quit voice",
                                       "face control", "back to face"]):
                 self.dictate_mode = False
+                self._dictation_has_typed = False
                 self.speak("Switching back to face control.")
                 return 'EXIT'
-            if "stop dictating" in t or "stop dictation" in t or "exit dictation" in t:
+            if (
+                "stop dictating" in t
+                or "stop dictation" in t
+                or "exit dictation" in t
+                or "dictation band" in t
+                or "dictation roko" in t
+                or "likhna band" in t
+            ):
                 self.dictate_mode = False
+                self._dictation_has_typed = False
                 print("\n🟢 [DICTATION OFF] Voice commands active.\n")
                 self.speak("Dictation off. Voice commands active.")
                 return True
-            if "dictate" in t or "dictation mode" in t:
+            if (
+            "dictate" in t
+            or "dictation mode" in t
+            or "start dictation" in t
+            or "start dictating" in t
+        ):
                 self.dictate_mode = False
+                self._dictation_has_typed = False
                 print("\n🟢 [DICTATION OFF] Voice commands active.\n")
                 self.speak("Dictation mode off. Voice commands active.")
                 return True
-            print(f"📝 [DICTATION ACTIVE — say 'stop dictation' to exit] Typing: '{t}'")
-            self._type_text(t)
+            print(f"📝 [DICTATION ACTIVE — say 'stop dictation' to exit] Typing: {text!r}")
+            self._type_dictation(text)
             return True
 
         # ── Incomplete command continuation window ─────────────────────────
@@ -431,7 +537,27 @@ class VoiceCommandController:
             )
             return True
 
-        # ── Exit voice mode ────────────────────────────────────────────────
+        # ── Quit MotionQ / Exit voice mode / Recalibrate ────────────────────
+        if any(k in t for k in ["quit motion", "exit motion"]):
+            self._pending_command = None
+            self.dictate_mode = False
+            self._cancel_power_action(quiet=True)
+            self.speak("Closing MotionQ.")
+            return 'QUIT_MOTION'
+
+        if t == "recalibrate" or "recalibrate" in t:
+            self._pending_command = None
+            self.dictate_mode = False
+            self.speak("Starting recalibration.")
+            return 'RECALIBRATE'
+
+        if t in ("cancel", "abort", "cancel shutdown", "cancel restart") or (
+            self._power_cancel_event is not None and "cancel" in t
+        ):
+            if self._cancel_power_action():
+                self._pending_command = None
+                return True
+
         if any(k in t for k in ["stop voice", "exit voice", "quit voice",
                                   "face control", "back to face"]):
             self._pending_command = None
@@ -439,8 +565,35 @@ class VoiceCommandController:
             self.speak("Switching back to face control.")
             return 'EXIT'
 
+        # ── Direct mode switching from Voice mode ──────────────────────────
+        if t in ("eye", "eye mode", "eye tracking", "switch to eye", "switch to i"):
+            self._pending_command = None
+            self.dictate_mode = False
+            self._cancel_power_action(quiet=True)
+            self.speak("Switching to eye tracking mode.")
+            return 'EYE'
+
+        if t in ("smile", "smile mode", "switch to smile"):
+            self._pending_command = None
+            self.dictate_mode = False
+            self._cancel_power_action(quiet=True)
+            self.speak("Switching to smile mode.")
+            return 'SMILE'
+
+        if t in ("head", "head mode", "head scroll", "switch to head"):
+            self._pending_command = None
+            self.dictate_mode = False
+            self._cancel_power_action(quiet=True)
+            self.speak("Switching to head scroll mode.")
+            return 'HEAD'
+
         # ── Open on-screen keyboard ────────────────────────────────────────
-        if "open keyboard" in t or "virtual keyboard" in t or "on screen keyboard" in t:
+        if (
+            t in ("keyboard", "keyboard mode")
+            or "open keyboard" in t
+            or "virtual keyboard" in t
+            or "on screen keyboard" in t
+        ):
             self._pending_command = None
             self.speak("Opening virtual keyboard.")
             return 'KEYBOARD'
@@ -451,11 +604,17 @@ class VoiceCommandController:
             self.speak("Dictation is already off.")
             return True
 
-        if "dictate" in t or "dictation mode" in t:
+        if (
+            "dictate" in t
+            or "dictation mode" in t
+            or "start dictation" in t
+            or "start dictating" in t
+        ):
             self._pending_command = None
             self.dictate_mode = True
+            self._dictation_has_typed = False
             print("\n🟡 [DICTATION ON] Speech will be typed. Say 'stop dictation' to return to commands.\n")
-            self.speak("Dictation mode on. Say stop dictation to return to commands.")
+            self.speak("Dictation on.")
             return True
 
         # ── Smart click by text on screen ──────────────────────────────────
@@ -854,6 +1013,11 @@ class VoiceCommandController:
         if "close window" in t or "close app" in t:
             self._hotkey("alt", "f4")
             return True
+        if t.startswith("close ") and not t.startswith("close tab"):
+            app = t[6:].strip()
+            if app:
+                self._close_window(app)
+                return True
         if "switch window" in t or "alt tab" in t:
             self._hotkey("alt", "tab")
             return True
@@ -1035,20 +1199,10 @@ class VoiceCommandController:
             self.speak("Locking screen.")
             return True
         if "shutdown" in t or "shut down" in t:
-            self.speak("Shutting down in 5 seconds. Say cancel to abort.")
-            time.sleep(5)
-            if self._is_windows:
-                self._run("shutdown /s /t 0")
-            else:
-                self._run("shutdown -h now")
+            self._schedule_power_action("shutdown")
             return True
         if "restart" in t or "reboot" in t:
-            self.speak("Restarting in 5 seconds.")
-            time.sleep(5)
-            if self._is_windows:
-                self._run("shutdown /r /t 0")
-            else:
-                self._run("reboot")
+            self._schedule_power_action("restart")
             return True
         if "sleep" in t and "timer" not in t:
             if self._is_windows:
@@ -1317,6 +1471,47 @@ class VoiceCommandController:
         # Fallback: Alt+Tab and hope for the best
         self.speak(f"Could not find {app_name}. Try Alt Tab to cycle windows.")
         self._hotkey("alt", "tab")
+
+    def _close_window(self, app_name: str):
+        """Close a window matching app_name by title (fallback: taskkill/wmctrl)."""
+        app_lower = app_name.lower()
+
+        if PYGETWINDOW_AVAILABLE:
+            try:
+                wins = [
+                    w for w in gw.getAllWindows()
+                    if w.title and app_lower in w.title.lower()
+                ]
+                if wins:
+                    title = wins[0].title
+                    wins[0].close()
+                    self.speak(f"Closed {app_name}.")
+                    print(f"🪟 Closed window: {title!r}")
+                    return
+            except Exception as e:
+                print(f"pygetwindow close error: {e}")
+
+        if self._is_linux:
+            res = subprocess.run(
+                ["wmctrl", "-c", app_name], capture_output=True
+            )
+            if res.returncode == 0:
+                self.speak(f"Closed {app_name}.")
+                return
+
+        if self._is_windows and app_lower in APP_MAP:
+            exe = APP_MAP[app_lower].get("windows", "")
+            if exe and not exe.endswith(":"):
+                proc_name = exe if exe.lower().endswith(".exe") else f"{exe}.exe"
+                res = subprocess.run(
+                    ["taskkill", "/IM", proc_name],
+                    capture_output=True,
+                )
+                if res.returncode == 0:
+                    self.speak(f"Closed {app_name}.")
+                    return
+
+        self.speak(f"Could not find {app_name} window.")
 
     # ══════════════════════════════════════════════════════════════════════
     # Quick replies
@@ -1617,6 +1812,51 @@ class VoiceCommandController:
         else:
             self.speak("Could not parse timer duration. Try: set timer 5 minutes.")
 
+    def _schedule_power_action(self, action: str, delay_sec: float = 8.0):
+        """Schedule a cancellable shutdown or restart in a background thread."""
+        self._cancel_power_action(quiet=True)
+        cancel_ev = threading.Event()
+        self._power_cancel_event = cancel_ev
+        self._power_action = action
+
+        verb = "Shutting down" if action == "shutdown" else "Restarting"
+        self.speak(f"{verb} in {int(delay_sec)} seconds. Say cancel to abort.")
+        print(f"⏳ {verb} in {delay_sec:.0f}s — say 'cancel' to abort.")
+
+        def _worker():
+            if cancel_ev.wait(timeout=delay_sec):
+                return
+            self._power_cancel_event = None
+            self._power_action = None
+            if action == "shutdown":
+                if self._is_windows:
+                    self._run("shutdown /s /t 0", "shutdown /s /t 0")
+                else:
+                    self._run("shutdown -h now")
+            else:
+                if self._is_windows:
+                    self._run("shutdown /r /t 0", "shutdown /r /t 0")
+                else:
+                    self._run("reboot")
+
+        self._power_thread = threading.Thread(target=_worker, daemon=True)
+        self._power_thread.start()
+
+    def _cancel_power_action(self, quiet: bool = False) -> bool:
+        """Cancel a pending shutdown or restart if one is active."""
+        ev = self._power_cancel_event
+        action = self._power_action
+        if ev is None or ev.is_set():
+            return False
+        ev.set()
+        self._power_cancel_event = None
+        self._power_action = None
+        label = "Shutdown" if action == "shutdown" else "Restart"
+        if not quiet:
+            print(f"🛑 {label} cancelled.")
+            self.speak(f"{label} cancelled.")
+        return True
+
     def _set_alarm(self, alarm_time_str: str):
         self.speak(f"Opening calendar to set alarm at {alarm_time_str}.")
         webbrowser.open(
@@ -1656,11 +1896,16 @@ class VoiceCommandController:
                         continue
                     if self._active_listener is not None:
                         self._active_listener.mark_dispatched(f"CMD:{text}")
+                    engine_name = (
+                        getattr(self._active_listener, "last_engine", None) or "Vosk"
+                    )
                     cmd_result = self.execute(text)
+                    if cmd_result:
+                        print(f"⚙️  [DISPATCHED] engine={engine_name} | command={text!r} | result={cmd_result}")
                     if cmd_result == 'EXIT':
                         break
-                    if cmd_result == 'KEYBOARD':
-                        result = 'KEYBOARD'
+                    if cmd_result in ('KEYBOARD', 'EYE', 'SMILE', 'HEAD', 'QUIT_MOTION', 'RECALIBRATE'):
+                        result = cmd_result
                         break
                     if cmd_result is False:
                         now = time.time()
@@ -1675,6 +1920,7 @@ class VoiceCommandController:
             self.dictate_mode = False
             self._pending_command = None
             self._active_listener = None
+            self._cancel_power_action(quiet=True)
             if self._recording:
                 try:
                     self._stop_macro()
@@ -1690,7 +1936,7 @@ class VoiceCommandController:
 
     def _build_recognizer(self, stop_flag=None):
         if ROBUST_VOSK_AVAILABLE:
-            print("📡 Using Robust Vosk (Indian accent, offline)")
+            print("📡 Using Sarvam Cloud STT (if key configured) + Vosk offline fallback")
             listener = RobustVoskListener(
                 cooldown=0.25,
                 is_muted_fn=self.is_mic_suppressed,

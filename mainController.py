@@ -41,15 +41,73 @@ from calibration_manager import CalibrationManager
 from voice_commands      import VoiceCommandController
 from virtual_keyboard    import run_keyboard_mode   # ← NEW
 from vosk_backend        import (
+    DEFAULT_MODE_MODEL,
     SD_AVAILABLE,
+    STRICT_GRAMMAR,
     StrictListener,
+    acquire_single_instance,
     get_cached_vosk_model,
     resolve_resource_path,
     validate_vosk_model,
 )
 
+try:
+    import pyttsx3
+    _TTS_OK = True
+except ImportError:
+    pyttsx3 = None
+    _TTS_OK = False
+
 voice_mode_active = threading.Event()
 voice_mic_released = threading.Event()
+app_exit_requested = threading.Event()
+_tts_lock = threading.Lock()
+_tts_speaking = False
+_tts_end_ts = 0.0
+
+
+def is_mode_mic_suppressed() -> bool:
+    return _tts_speaking or ((time.monotonic() - _tts_end_ts) < 0.35)
+
+
+def speak_prompt(text: str):
+    """Speak a calibration, status, or error prompt aloud synchronously."""
+    global _tts_speaking, _tts_end_ts
+    print(f"🔊 {text}")
+    if not _TTS_OK:
+        return
+    with _tts_lock:
+        _tts_speaking = True
+        com_init = False
+        engine = None
+        try:
+            try:
+                import pythoncom
+                pythoncom.CoInitialize()
+                com_init = True
+            except ImportError:
+                pass
+            engine = pyttsx3.init()
+            engine.setProperty("rate", 165)
+            engine.setProperty("volume", 0.9)
+            engine.say(text)
+            engine.runAndWait()
+        except Exception as e:
+            print(f"⚠️ TTS error: {e}")
+        finally:
+            if engine is not None:
+                try:
+                    engine.stop()
+                except Exception:
+                    pass
+            if com_init:
+                try:
+                    import pythoncom
+                    pythoncom.CoUninitialize()
+                except Exception:
+                    pass
+            _tts_end_ts = time.monotonic()
+            _tts_speaking = False
 
 # ── Speech recognition imports ────────────────────────────────────────────────
 
@@ -69,12 +127,21 @@ except ImportError:
 
 # ── Mode configuration ────────────────────────────────────────────────────────
 
+QUIT_MODE = -1
+RECALIBRATE_MODE = -2
+
 VALID_COMMANDS = {
-    'eye':      0,
-    'smile':    1,
-    'head':     2,
-    'voice':    3,
-    'keyboard': 4,   # ← NEW
+    'eye':               0,
+    'smile':             1,
+    'head':              2,
+    'voice':             3,
+    'keyboard':          4,   # ← NEW
+    'quit motion':       QUIT_MODE,
+    'quit motion q':     QUIT_MODE,
+    'quit motion queue': QUIT_MODE,
+    'quit motion cue':   QUIT_MODE,
+    'quit motion you':   QUIT_MODE,
+    'recalibrate':       RECALIBRATE_MODE,
 }
 
 MODE_NAMES = {
@@ -85,6 +152,14 @@ MODE_NAMES = {
     4: "⌨️  Virtual Keyboard",   # ← NEW
 }
 
+MODE_SPOKEN_NAMES = {
+    0: "eye tracking",
+    1: "smile",
+    2: "head scroll",
+    3: "voice",
+    4: "keyboard",
+}
+
 
 # ══════════════════════════════════════════════════════════════════════════════
 # Voice recognition listeners (for switching modes)
@@ -92,11 +167,13 @@ MODE_NAMES = {
 
 
 def _listen_with_pyaudio_vosk(confidence_threshold: float = 0.70):
-    """Fallback offline mode listener using PyAudio + model/ when sounddevice is unavailable."""
+    """Fallback offline mode listener using PyAudio when sounddevice is unavailable."""
     if not PYAUDIO_AVAILABLE:
         raise RuntimeError("Neither sounddevice nor PyAudio is available.")
 
-    model = get_cached_vosk_model("model", allow_download=False)
+    model = get_cached_vosk_model(DEFAULT_MODE_MODEL, allow_download=False)
+    if model is None and DEFAULT_MODE_MODEL != "model":
+        model = get_cached_vosk_model("model", allow_download=False)
     if model is None:
         model_path = resolve_resource_path("model")
         valid, err_msg = validate_vosk_model(model_path)
@@ -104,7 +181,7 @@ def _listen_with_pyaudio_vosk(confidence_threshold: float = 0.70):
             raise RuntimeError(err_msg)
         model = Model(model_path)
 
-    grammar = '["eye", "smile", "head", "voice", "keyboard", "[unk]"]'
+    grammar = json.dumps(STRICT_GRAMMAR)
 
     def make_recognizer():
         rec = KaldiRecognizer(model, 16000)
@@ -156,15 +233,17 @@ def _listen_with_pyaudio_vosk(confidence_threshold: float = 0.70):
     consecutive_errors = 0
 
     try:
-        while True:
+        while not app_exit_requested.is_set():
             if voice_mode_active.is_set():
                 close_mic(p, stream)
                 p, stream = None, None
                 voice_mic_released.set()
-                while voice_mode_active.is_set():
+                while voice_mode_active.is_set() and not app_exit_requested.is_set():
                     time.sleep(0.05)
+                if app_exit_requested.is_set():
+                    return
                 voice_mic_released.clear()
-                while not voice_mode_active.is_set():
+                while not voice_mode_active.is_set() and not app_exit_requested.is_set():
                     try:
                         p, stream = open_mic()
                         consecutive_errors = 0
@@ -172,6 +251,8 @@ def _listen_with_pyaudio_vosk(confidence_threshold: float = 0.70):
                     except Exception as e:
                         print(f"⚠️ Waiting for microphone: {e}")
                         time.sleep(1)
+                if app_exit_requested.is_set():
+                    return
                 rec = make_recognizer()
                 continue
 
@@ -193,7 +274,12 @@ def _listen_with_pyaudio_vosk(confidence_threshold: float = 0.70):
                     time.sleep(0.1)
                 continue
 
-            if voice_mode_active.is_set():
+            if voice_mode_active.is_set() or app_exit_requested.is_set():
+                continue
+
+            if is_mode_mic_suppressed():
+                if hasattr(rec, "Reset"):
+                    rec.Reset()
                 continue
 
             if rec.AcceptWaveform(data):
@@ -206,19 +292,28 @@ def _listen_with_pyaudio_vosk(confidence_threshold: float = 0.70):
 
                 words = text.split()
                 word_results = result.get("result", [])
-                if len(words) != 1 or text == "[unk]" or text not in VALID_COMMANDS:
-                    print(f"🚫 Rejected mode (not exact single command): {text!r}")
+                if text == "[unk]" or text not in VALID_COMMANDS:
+                    print(f"🚫 Rejected mode (not exact command): {text!r}")
                     continue
 
                 if word_results:
-                    if len(word_results) != 1 or word_results[0].get("word", "").lower() != text:
-                        print(f"🚫 Rejected mode (token mismatch): {text!r}")
+                    if len(word_results) != len(words):
+                        print(f"🚫 Rejected mode (token count mismatch): {text!r}")
                         continue
-                    if "conf" in word_results[0]:
-                        conf = float(word_results[0]["conf"])
-                        if conf < confidence_threshold:
-                            print(f"🚫 Rejected mode '{text}' (conf={conf:.2f} < {confidence_threshold:.2f})")
-                            continue
+                    token_ok = True
+                    for tok, expected in zip(word_results, words):
+                        if tok.get("word", "").lower() != expected:
+                            print(f"🚫 Rejected mode (token mismatch): {text!r}")
+                            token_ok = False
+                            break
+                        if "conf" in tok:
+                            conf = float(tok["conf"])
+                            if conf < confidence_threshold:
+                                print(f"🚫 Rejected mode '{text}' (conf={conf:.2f} < {confidence_threshold:.2f})")
+                                token_ok = False
+                                break
+                    if not token_ok:
+                        continue
 
                 if time.time() - last_command_time < cooldown:
                     continue
@@ -232,24 +327,27 @@ def _listen_with_pyaudio_vosk(confidence_threshold: float = 0.70):
 
 
 def listen_with_vosk(confidence_threshold: float = 0.70, diagnostics: bool = True):
-    print("\n⏳ Loading Vosk model (OFFLINE)...")
+    print(f"\n⏳ Loading Vosk model ({DEFAULT_MODE_MODEL}, OFFLINE)...")
 
     if SD_AVAILABLE:
         listener = StrictListener(
-            model_name="model",
+            model_name=DEFAULT_MODE_MODEL,
             cooldown=2.5,
             confidence_threshold=confidence_threshold,
+            is_muted_fn=is_mode_mic_suppressed,
             diagnostics=diagnostics,
         )
         if listener.ready:
-            print("✅ Vosk Voice System Ready (OFFLINE, sounddevice)")
+            print(f"✅ Vosk Voice System Ready (OFFLINE, sounddevice, model={listener.model_name})")
             print("🔊 Listening for mode commands...\n")
             first_run = True
-            while True:
+            while not app_exit_requested.is_set():
                 if voice_mode_active.is_set():
                     voice_mic_released.set()
-                    while voice_mode_active.is_set():
+                    while voice_mode_active.is_set() and not app_exit_requested.is_set():
                         time.sleep(0.05)
+                    if app_exit_requested.is_set():
+                        return
                     voice_mic_released.clear()
                     first_run = False
                     continue
@@ -258,14 +356,15 @@ def listen_with_vosk(confidence_threshold: float = 0.70, diagnostics: bool = Tru
                     listener.listen(stop_event=voice_mode_active, calibrate_first=first_run)
                 ) as mode_gen:
                     for word in mode_gen:
+                        if app_exit_requested.is_set():
+                            return
                         if voice_mode_active.is_set():
                             break
                         if word in VALID_COMMANDS:
                             yield VALID_COMMANDS[word]
                     first_run = False
-                # If StrictListener exited because voice_mode_active was set, loop to
-                # top to signal voice_mic_released immediately; if it exited cleanly
-                # without voice_mode_active, pause briefly before re-arming.
+                if app_exit_requested.is_set():
+                    return
                 if not voice_mode_active.is_set():
                     time.sleep(0.05)
             return
@@ -299,13 +398,15 @@ def listen_with_google():
     consecutive_errors = 0
 
     try:
-        while True:
+        while not app_exit_requested.is_set():
             try:
                 if voice_mode_active.is_set():
                     microphone = None
                     voice_mic_released.set()
-                    while voice_mode_active.is_set():
+                    while voice_mode_active.is_set() and not app_exit_requested.is_set():
                         time.sleep(0.1)
+                    if app_exit_requested.is_set():
+                        return
                     voice_mic_released.clear()
                     microphone = sr.Microphone()
                     continue
@@ -314,7 +415,7 @@ def listen_with_google():
                     print("🎤 Ready for mode command...")
                     audio = recognizer.listen(source, timeout=2, phrase_time_limit=3)
 
-                if voice_mode_active.is_set():
+                if voice_mode_active.is_set() or app_exit_requested.is_set():
                     continue
 
                 try:
@@ -438,19 +539,39 @@ def run_feature(mode: int, cap, stop_flag: threading.Event,
             vc = VoiceCommandController(cap=cap)
             result = vc.run(stop_flag)
 
+            if result == 'RECALIBRATE':
+                recalibrate_all(cap, calibration_manager)
+            elif result == 'QUIT_MOTION':
+                app_exit_requested.set()
+
         except Exception as e:
             print(f"❌ Voice mode error: {e}")
+            speak_prompt("Voice mode encountered an error.")
             traceback.print_exc()
 
         finally:
-            voice_mode_active.clear()
+            if not app_exit_requested.is_set():
+                voice_mode_active.clear()
 
-        if result == 'KEYBOARD':
-            print("\n🔀 Voice → Keyboard mode\n")
-            stop_flag.clear()
-            run_keyboard_mode(
-                cap, stop_flag, eye_tracker=eye_tracker
-            )
+        if not app_exit_requested.is_set():
+            if result == 'EYE':
+                print("\n🔀 Voice → Eye Tracking mode\n")
+                stop_flag.clear()
+                eye_tracker.run_modular(cap, stop_flag)
+            elif result == 'SMILE':
+                print("\n🔀 Voice → Smile mode\n")
+                stop_flag.clear()
+                run_smile_control(cap, stop_flag, calibration_manager, eye_tracker=eye_tracker)
+            elif result == 'HEAD':
+                print("\n🔀 Voice → Head Scroll mode\n")
+                stop_flag.clear()
+                run_head_control(cap, stop_flag, calibration_manager, eye_tracker=eye_tracker)
+            elif result == 'KEYBOARD':
+                print("\n🔀 Voice → Keyboard mode\n")
+                stop_flag.clear()
+                run_keyboard_mode(
+                    cap, stop_flag, eye_tracker=eye_tracker
+                )
 
 
     elif mode == 4:
@@ -468,7 +589,7 @@ def run_feature(mode: int, cap, stop_flag: threading.Event,
 def auto_calibrate_smile(cap, calibration_manager):
     """Calibrate smile using lip corner distance."""
     print("\n📸 Smile Calibration Starting...")
-    print("⚠️  Keep NEUTRAL face (no smile) for 3 seconds!")
+    speak_prompt("Starting smile calibration. Please keep a neutral face for 3 seconds.")
 
     import mediapipe as mp
     import math
@@ -484,77 +605,83 @@ def auto_calibrate_smile(cap, calibration_manager):
     LEFT_LIP_CORNER  = 61
     RIGHT_LIP_CORNER = 291
 
-    cv2.namedWindow("Calibration", cv2.WINDOW_NORMAL)
-    cv2.moveWindow("Calibration", 100, 100)
-    cv2.resizeWindow("Calibration", 640, 480)
+    try:
+        cv2.namedWindow("Calibration", cv2.WINDOW_NORMAL)
+        cv2.moveWindow("Calibration", 100, 100)
+        cv2.resizeWindow("Calibration", 640, 480)
 
-    # ── Neutral phase ──────────────────────────────────────────────────────
-    neutral_samples = []
-    start = time.time()
-    while time.time() - start < 3:
-        ret, frame = cap.read()
-        if not ret:
-            continue
-        frame     = cv2.flip(frame, 1)
-        rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        results   = face_mesh.process(rgb_frame)
-        if results.multi_face_landmarks:
-            h, w, _ = frame.shape
-            lm = results.multi_face_landmarks[0].landmark
-            lc = lm[LEFT_LIP_CORNER];  rc = lm[RIGHT_LIP_CORNER]
-            x1, y1 = int(lc.x * w), int(lc.y * h)
-            x2, y2 = int(rc.x * w), int(rc.y * h)
-            dist = math.sqrt((x2-x1)**2 + (y2-y1)**2)
-            neutral_samples.append(dist)
-            cv2.circle(frame, (x1, y1), 5, (0, 255, 255), -1)
-            cv2.circle(frame, (x2, y2), 5, (0, 255, 255), -1)
-            cv2.line(frame, (x1, y1), (x2, y2), (0, 255, 255), 2)
-            cv2.putText(frame, f"Distance: {dist:.1f}", (10, 30),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 0), 2)
-        remaining = int(3 - (time.time() - start))
-        cv2.putText(frame, f"NEUTRAL FACE: {remaining}s", (80, 240),
-                    cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 255, 255), 3)
-        cv2.imshow("Calibration", frame)
-        cv2.waitKey(1)
+        # ── Neutral phase ──────────────────────────────────────────────────────
+        neutral_samples = []
+        start = time.time()
+        while time.time() - start < 3:
+            ret, frame = cap.read()
+            if not ret:
+                continue
+            frame     = cv2.flip(frame, 1)
+            rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            results   = face_mesh.process(rgb_frame)
+            if results.multi_face_landmarks:
+                h, w, _ = frame.shape
+                lm = results.multi_face_landmarks[0].landmark
+                lc = lm[LEFT_LIP_CORNER];  rc = lm[RIGHT_LIP_CORNER]
+                x1, y1 = int(lc.x * w), int(lc.y * h)
+                x2, y2 = int(rc.x * w), int(rc.y * h)
+                dist = math.sqrt((x2-x1)**2 + (y2-y1)**2)
+                neutral_samples.append(dist)
+                cv2.circle(frame, (x1, y1), 5, (0, 255, 255), -1)
+                cv2.circle(frame, (x2, y2), 5, (0, 255, 255), -1)
+                cv2.line(frame, (x1, y1), (x2, y2), (0, 255, 255), 2)
+                cv2.putText(frame, f"Distance: {dist:.1f}", (10, 30),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 0), 2)
+            remaining = int(3 - (time.time() - start))
+            cv2.putText(frame, f"NEUTRAL FACE: {remaining}s", (80, 240),
+                        cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 255, 255), 3)
+            cv2.imshow("Calibration", frame)
+            cv2.waitKey(1)
 
-    neutral_distance = (sum(neutral_samples) / len(neutral_samples)
-                        if neutral_samples else 50.0)
-    print(f"✅ Neutral distance: {neutral_distance:.1f}")
+        neutral_distance = (sum(neutral_samples) / len(neutral_samples)
+                            if neutral_samples else 50.0)
+        print(f"✅ Neutral distance: {neutral_distance:.1f}")
 
-    # ── Smile phase ────────────────────────────────────────────────────────
-    print("Now SMILE BIG for 3 seconds!")
-    time.sleep(0.5)
-    smile_samples = []
-    start = time.time()
-    while time.time() - start < 3:
-        ret, frame = cap.read()
-        if not ret:
-            continue
-        frame     = cv2.flip(frame, 1)
-        rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        results   = face_mesh.process(rgb_frame)
-        if results.multi_face_landmarks:
-            h, w, _ = frame.shape
-            lm = results.multi_face_landmarks[0].landmark
-            lc = lm[LEFT_LIP_CORNER];  rc = lm[RIGHT_LIP_CORNER]
-            x1, y1 = int(lc.x * w), int(lc.y * h)
-            x2, y2 = int(rc.x * w), int(rc.y * h)
-            dist = math.sqrt((x2-x1)**2 + (y2-y1)**2)
-            smile_samples.append(dist)
-            cv2.circle(frame, (x1, y1), 5, (0, 255, 0), -1)
-            cv2.circle(frame, (x2, y2), 5, (0, 255, 0), -1)
-            cv2.line(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
-            cv2.putText(frame, f"Distance: {dist:.1f}", (10, 30),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 0), 2)
-        remaining = int(3 - (time.time() - start))
-        cv2.putText(frame, f"SMILE BIG: {remaining}s", (180, 240),
-                    cv2.FONT_HERSHEY_SIMPLEX, 1.2, (0, 255, 0), 3)
-        cv2.imshow("Calibration", frame)
-        cv2.waitKey(1)
+        # ── Smile phase ────────────────────────────────────────────────────────
+        speak_prompt("Now smile big for 3 seconds.")
+        time.sleep(0.3)
+        smile_samples = []
+        start = time.time()
+        while time.time() - start < 3:
+            ret, frame = cap.read()
+            if not ret:
+                continue
+            frame     = cv2.flip(frame, 1)
+            rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            results   = face_mesh.process(rgb_frame)
+            if results.multi_face_landmarks:
+                h, w, _ = frame.shape
+                lm = results.multi_face_landmarks[0].landmark
+                lc = lm[LEFT_LIP_CORNER];  rc = lm[RIGHT_LIP_CORNER]
+                x1, y1 = int(lc.x * w), int(lc.y * h)
+                x2, y2 = int(rc.x * w), int(rc.y * h)
+                dist = math.sqrt((x2-x1)**2 + (y2-y1)**2)
+                smile_samples.append(dist)
+                cv2.circle(frame, (x1, y1), 5, (0, 255, 0), -1)
+                cv2.circle(frame, (x2, y2), 5, (0, 255, 0), -1)
+                cv2.line(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
+                cv2.putText(frame, f"Distance: {dist:.1f}", (10, 30),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 0), 2)
+            remaining = int(3 - (time.time() - start))
+            cv2.putText(frame, f"SMILE BIG: {remaining}s", (180, 240),
+                        cv2.FONT_HERSHEY_SIMPLEX, 1.2, (0, 255, 0), 3)
+            cv2.imshow("Calibration", frame)
+            cv2.waitKey(1)
 
-    smile_distance = (sum(smile_samples) / len(smile_samples)
-                      if smile_samples else neutral_distance * 1.2)
-    cv2.destroyAllWindows()
+        smile_distance = (sum(smile_samples) / len(smile_samples)
+                          if smile_samples else neutral_distance * 1.2)
+    finally:
+        try:
+            face_mesh.close()
+        except Exception:
+            pass
+        cv2.destroyAllWindows()
 
     diff = smile_distance - neutral_distance
     smile_threshold = max(diff * 0.6, 8)
@@ -567,42 +694,56 @@ def auto_calibrate_smile(cap, calibration_manager):
 
 def auto_calibrate_head(cap, calibration_manager):
     print("\n📸 Head Calibration Starting...")
-    print("Hold head STEADY for 3 seconds!")
+    speak_prompt("Starting head calibration. Hold your head steady looking at the center for 3 seconds.")
 
     import mediapipe as mp
     mp_face_mesh = mp.solutions.face_mesh
     face_mesh    = mp_face_mesh.FaceMesh(refine_landmarks=True)
 
-    cv2.namedWindow("Calibration", cv2.WINDOW_NORMAL)
-    cv2.moveWindow("Calibration", 100, 100)
-    cv2.resizeWindow("Calibration", 640, 480)
+    try:
+        cv2.namedWindow("Calibration", cv2.WINDOW_NORMAL)
+        cv2.moveWindow("Calibration", 100, 100)
+        cv2.resizeWindow("Calibration", 640, 480)
 
-    neutral_samples = []
-    start = time.time()
-    while time.time() - start < 3:
-        ret, frame = cap.read()
-        if not ret:
-            continue
-        frame     = cv2.flip(frame, 1)
-        rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        results   = face_mesh.process(rgb_frame)
-        if results.multi_face_landmarks:
-            h, w, _ = frame.shape
-            nose = results.multi_face_landmarks[0].landmark[1]
-            nose_y = int(nose.y * h)
-            neutral_samples.append(nose_y)
-            cv2.circle(frame, (int(nose.x * w), nose_y), 6, (0, 255, 0), -1)
-        remaining = int(3 - (time.time() - start))
-        cv2.putText(frame, f"HOLD STEADY: {remaining}s", (150, 240),
-                    cv2.FONT_HERSHEY_SIMPLEX, 1.2, (0, 255, 255), 3)
-        cv2.imshow("Calibration", frame)
-        cv2.waitKey(1)
+        neutral_samples = []
+        start = time.time()
+        while time.time() - start < 3:
+            ret, frame = cap.read()
+            if not ret:
+                continue
+            frame     = cv2.flip(frame, 1)
+            rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            results   = face_mesh.process(rgb_frame)
+            if results.multi_face_landmarks:
+                h, w, _ = frame.shape
+                nose = results.multi_face_landmarks[0].landmark[1]
+                nose_y = int(nose.y * h)
+                neutral_samples.append(nose_y)
+                cv2.circle(frame, (int(nose.x * w), nose_y), 6, (0, 255, 0), -1)
+            remaining = int(3 - (time.time() - start))
+            cv2.putText(frame, f"HOLD STEADY: {remaining}s", (150, 240),
+                        cv2.FONT_HERSHEY_SIMPLEX, 1.2, (0, 255, 255), 3)
+            cv2.imshow("Calibration", frame)
+            cv2.waitKey(1)
 
-    neutral_y = (sum(neutral_samples) / len(neutral_samples)
-                 if neutral_samples else 240)
-    cv2.destroyAllWindows()
+        neutral_y = (sum(neutral_samples) / len(neutral_samples)
+                     if neutral_samples else 240)
+    finally:
+        try:
+            face_mesh.close()
+        except Exception:
+            pass
+        cv2.destroyAllWindows()
+
     calibration_manager.set_head_calibration(neutral_y)
     print(f"✅ Head neutral: {neutral_y:.1f}\n")
+
+
+def recalibrate_all(cap, calibration_manager):
+    """Run full smile + head recalibration hands-free by voice."""
+    auto_calibrate_smile(cap, calibration_manager)
+    auto_calibrate_head(cap, calibration_manager)
+    speak_prompt("Recalibration complete. Say eye, smile, head, voice, or keyboard.")
 
 
 def initial_calibration(cap, calibration_manager):
@@ -626,7 +767,8 @@ def initial_calibration(cap, calibration_manager):
     print("=" * 60)
     print("✅ CALIBRATION COMPLETE!")
     print("=" * 60)
-    print("\n🎤 Say: 'EYE', 'SMILE', 'HEAD', 'VOICE', or 'KEYBOARD'\n")
+    speak_prompt("MotionQ ready. Say eye, smile, head, voice, or keyboard.")
+    print("\n🎤 Say: 'EYE', 'SMILE', 'HEAD', 'VOICE', 'KEYBOARD', 'RECALIBRATE', or 'QUIT MOTION'\n")
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -634,21 +776,27 @@ def initial_calibration(cap, calibration_manager):
 # ══════════════════════════════════════════════════════════════════════════════
 
 if __name__ == "__main__":
+    if not acquire_single_instance("App"):
+        print("ℹ️  MotionQ is already running.")
+        sys.exit(0)
+
     print("=" * 60)
     print("🎯 FACE CONTROL SYSTEM")
     print("=" * 60)
     print("\n📋 Features:")
-    print("   • 'EYE'      → Eye tracking + double blink to click")
-    print("   • 'SMILE'    → Smile to right-click  +  eye tracking")
-    print("   • 'HEAD'     → Head tilt to scroll + eye tracking")
-    print("   • 'VOICE'    → Full voice command controller")
-    print("   • 'KEYBOARD' → Floating on-screen keyboard + eye tracking")
-    print("\nControls: Q = Stop current mode | Ctrl+C = Exit")
+    print("   • 'EYE'         → Eye tracking + double blink to click")
+    print("   • 'SMILE'       → Smile to right-click  +  eye tracking")
+    print("   • 'HEAD'        → Head tilt to scroll + eye tracking")
+    print("   • 'VOICE'       → Full voice command controller")
+    print("   • 'KEYBOARD'    → Floating on-screen keyboard + eye tracking")
+    print("   • 'RECALIBRATE' → Re-run smile & head calibration")
+    print("   • 'QUIT MOTION' → Exit MotionQ completely")
+    print("\nControls: Say a mode name or 'quit motion' (or Q / Ctrl+C)")
     print("=" * 60)
 
     cap = cv2.VideoCapture(0)
     if not cap.isOpened():
-        print("❌ Cannot open webcam!")
+        speak_prompt("Cannot open webcam. Please check your camera.")
         sys.exit(1)
 
     cap.set(cv2.CAP_PROP_FRAME_WIDTH,  640)
@@ -666,55 +814,82 @@ if __name__ == "__main__":
     thread       = None
 
     try:
-        for new_mode in listen_for_commands():
-            if new_mode is None:
-                continue
+        with contextlib.closing(listen_for_commands()) as cmd_gen:
+            for new_mode in cmd_gen:
+                if app_exit_requested.is_set():
+                    break
+                if new_mode is None:
+                    continue
 
-            if (
-                thread is not None
-                and thread.is_alive()
-                and current_mode == new_mode
-                and (new_mode != 3 or voice_mode_active.is_set())
-            ):
-                print("ℹ️  Already running this mode. Press Q to stop first.")
-                continue
+                if new_mode == QUIT_MODE:
+                    print("\n⏹️  'QUIT MOTION' received — closing MotionQ...")
+                    if thread is not None and thread.is_alive():
+                        stop_flag.set()
+                        thread.join(timeout=3)
+                    app_exit_requested.set()
+                    speak_prompt("Closing MotionQ.")
+                    break
 
-            # Stop whatever is running
-            if thread is not None and thread.is_alive():
-                print("\n⏸️  Stopping current mode...")
-                stop_flag.set()
-                thread.join(timeout=3)
-                time.sleep(0.5)
+                if new_mode == RECALIBRATE_MODE:
+                    if thread is not None and thread.is_alive():
+                        stop_flag.set()
+                        thread.join(timeout=3)
+                        time.sleep(0.3)
+                    current_mode = None
+                    recalibrate_all(cap, calibration_manager)
+                    continue
 
-            # Start new mode
-            current_mode = new_mode
-            stop_flag    = threading.Event()
-            if current_mode == 3:
-                voice_mic_released.clear()
-                voice_mode_active.set()
+                if (
+                    thread is not None
+                    and thread.is_alive()
+                    and current_mode == new_mode
+                    and (new_mode != 3 or voice_mode_active.is_set())
+                ):
+                    speak_prompt(f"Already in {MODE_SPOKEN_NAMES.get(new_mode, 'that')} mode.")
+                    continue
 
-            thread = threading.Thread(
-                target=run_feature,
-                args=(current_mode, cap, stop_flag,
-                      calibration_manager, eye_tracker),
-            )
-            thread.daemon = True
-            try:
-                thread.start()
-            except Exception:
+                # Stop whatever is running
+                if thread is not None and thread.is_alive():
+                    print("\n⏸️  Stopping current mode...")
+                    stop_flag.set()
+                    thread.join(timeout=3)
+                    time.sleep(0.5)
+
+                # Start new mode
+                current_mode = new_mode
+                stop_flag    = threading.Event()
                 if current_mode == 3:
-                    voice_mode_active.clear()
-                raise
-            time.sleep(0.3)
+                    voice_mic_released.clear()
+                    voice_mode_active.set()
+
+                thread = threading.Thread(
+                    target=run_feature,
+                    args=(current_mode, cap, stop_flag,
+                          calibration_manager, eye_tracker),
+                )
+                thread.daemon = True
+                try:
+                    thread.start()
+                except Exception:
+                    if current_mode == 3:
+                        voice_mode_active.clear()
+                    raise
+                time.sleep(0.3)
 
     except KeyboardInterrupt:
         print("\n\n⏹️  Shutting down...")
+        app_exit_requested.set()
         if stop_flag:
             stop_flag.set()
         if thread:
             thread.join(timeout=2)
 
     finally:
+        app_exit_requested.set()
+        if stop_flag:
+            stop_flag.set()
+        if thread and thread.is_alive():
+            thread.join(timeout=3)
         cap.release()
         cv2.destroyAllWindows()
         print("\n✅ Goodbye!\n")

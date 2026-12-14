@@ -40,11 +40,11 @@ class EyeTrackingMouse:
         self.blink_state = "IDLE"
         self.blink_start_time = 0.0
         self.blink_end_time = 0.0
-        self.double_blink_window = 0.75
+        self.double_blink_window = 1.25
         self.min_blink_duration = 0.025
-        self.max_blink_duration = 0.50
-        self.min_inter_blink_gap = 0.065
-        self.click_cooldown_sec = 0.85
+        self.max_blink_duration = 0.80
+        self.min_inter_blink_gap = 0.04
+        self.click_cooldown_sec = 0.70
         self._last_click_time = 0.0
         self._eyes_closed = False
         self._wait_for_open = False
@@ -112,8 +112,8 @@ class EyeTrackingMouse:
             if self._open_ear is None:
                 self._open_ear = max(0.20, min(0.36, ear))
 
-            close_thr = min(0.185, max(0.12, self._open_ear * 0.65))
-            open_thr = min(0.225, max(0.16, self._open_ear * 0.80))
+            close_thr = min(0.23, max(0.14, self._open_ear * 0.74))
+            open_thr = min(0.26, max(0.17, self._open_ear * 0.86))
             self._using_ear = True
             self._last_metric = ear
             self._last_close_thr = close_thr
@@ -188,7 +188,7 @@ class EyeTrackingMouse:
 
             is_blinking = self.detect_blink(landmarks, frame_h, frame_w)
 
-            if not is_blinking:
+            if not is_blinking and self.blink_state != "WAIT_FOR_2":
                 if (
                     self._last_cursor_x is None
                     or self._last_cursor_y is None
@@ -272,7 +272,12 @@ class EyeTrackingMouse:
                 if self._using_ear
                 else f"R:{self._last_metric:.3f}<{self._last_close_thr:.3f}"
             )
-            cv2.putText(frame, f"Eye: {self.blink_state} ({metric_lbl})", (50, 36),
+            state_label = (
+                "BLINK 1 OK - BLINK AGAIN!"
+                if self.blink_state == "WAIT_FOR_2"
+                else self.blink_state
+            )
+            cv2.putText(frame, f"Eye: {state_label} ({metric_lbl})", (50, 36),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.5, status_color, 1)
 
             if self.last_message_frames > 0:

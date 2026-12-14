@@ -1,8 +1,9 @@
 # ── Core computer vision & face tracking ──────────────────────────────────────
-opencv-python>=4.8.0
-mediapipe>=0.10.0,<0.11.0
-protobuf>=3.20.3,<4.0.0
-numpy>=1.24.0
+opencv-python>=4.8.0,<4.12.0
+opencv-contrib-python>=4.8.0,<4.12.0
+mediapipe==0.10.21
+protobuf>=4.25.3,<5.0.0
+numpy>=1.24.0,<2.0.0
 
 # ── GUI automation ─────────────────────────────────────────────────────────────
 pyautogui>=0.9.54
@@ -12,6 +13,7 @@ sounddevice>=0.5.0               # Primary audio stream backend (Vosk listeners)
 pyaudio>=0.2.13
 SpeechRecognition>=3.10.0        # Optional Google Web Speech API fallback
 vosk>=0.3.45                     # Offline speech recognition (model/ & model-en-in/)
+requests>=2.31.0                 # Optional Sarvam AI cloud STT (cloud_stt.py)
 pyttsx3>=2.90                    # Text-to-speech feedback
 comtypes>=1.4.0; sys_platform == "win32"   # Windows SAPI5 speech driver for pyttsx3
 pywin32>=306; sys_platform == "win32"      # Windows COM / window management support

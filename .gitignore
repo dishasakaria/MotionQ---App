@@ -23,6 +23,7 @@ build_release/
 dist/
 dist_release/
 *.manifest
+Tesseract-OCR/
 
 # Vosk models (default model/ and model-en-in/ remain tracked on main;
 # ignore extra downloaded models or archives added locally)
