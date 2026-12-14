@@ -106,10 +106,15 @@ except ImportError:
     WisprGroqListener = None
 
     def is_stop_motionq_phrase(text: str) -> bool:
-        return normalize_command_text(text) in {
-            "stop motionq", "stop motion q", "stop motion cue",
-            "exit motionq", "quit motionq", "close motionq",
-        }
+        norm = normalize_command_text(text)
+        if norm in {
+            "stop motion", "stop motionq", "stop motion q", "stop motion cue", "stop motionq q",
+            "exit motion", "exit motionq", "exit motion q", "exit motion cue", "exit motionq q",
+            "quit motion", "quit motionq", "quit motion q", "quit motion cue", "quit motionq q",
+            "close motionq",
+        }:
+            return True
+        return bool(re.match(r"^(stop|exit|quit|close|shut down)\s+motion(?:\s*(?:q|cue|queue))*$", norm))
 
     def normalize_conversational_command(text: str) -> str:
         return normalize_command_text(text)
@@ -350,6 +355,7 @@ class VoiceCommandController:
         self._pending_command: str | None = None
         self._pending_deadline: float = 0.0
         self._pending_timeout_sec: float = 2.5
+        self._pending_confirmation: tuple[str, str, float] | None = None
 
         if captions is not None:
             self._captions = captions
@@ -379,6 +385,12 @@ class VoiceCommandController:
 
         # Universal Windows launcher, native UIAutomation clicking & overlay HUD
         self._app_launcher = WindowsAppLauncher() if WIN_AUTO_AVAILABLE else None
+        if self._app_launcher is not None:
+            threading.Thread(
+                target=self._app_launcher._ensure_loaded,
+                name="MotionQAppIndexWarmup",
+                daemon=True,
+            ).start()
         self._ui_ctrl = WindowsUIController() if WIN_AUTO_AVAILABLE else None
         self._overlay = ScreenOverlayManager() if WIN_AUTO_AVAILABLE else None
         self._ai_resolving = False
@@ -498,24 +510,86 @@ class VoiceCommandController:
     def _type_text(self, text: str):
         if not text:
             return
-        if PYAUTOGUI_AVAILABLE:
-            lines = text.split("\n")
-            for idx, line in enumerate(lines):
-                if line:
-                    if line.isascii():
-                        pyautogui.typewrite(line, interval=0.02)
-                    else:
-                        try:
-                            import pyperclip
-                            pyperclip.copy(line)
+        lines = text.split("\n")
+        for idx, line in enumerate(lines):
+            if line:
+                typed = False
+                if not line.isascii():
+                    try:
+                        import pyperclip
+                        pyperclip.copy(line)
+                        if PYAUTOGUI_AVAILABLE:
                             pyautogui.hotkey("ctrl", "v")
-                        except Exception:
-                            ascii_line = line.encode("ascii", "ignore").decode("ascii")
-                            if ascii_line:
-                                pyautogui.typewrite(ascii_line, interval=0.02)
-                if idx < len(lines) - 1:
+                            typed = True
+                    except Exception:
+                        typed = False
+                if not typed and self._kb_ctrl is not None:
+                    try:
+                        self._kb_ctrl.type(line)
+                        typed = True
+                    except Exception:
+                        typed = False
+                if not typed and PYAUTOGUI_AVAILABLE:
+                    if line.isascii():
+                        pyautogui.typewrite(line, interval=0.015)
+                    else:
+                        ascii_line = line.encode("ascii", "ignore").decode("ascii")
+                        if ascii_line:
+                            pyautogui.typewrite(ascii_line, interval=0.015)
+            if idx < len(lines) - 1:
+                if self._kb_ctrl is not None:
+                    try:
+                        self._kb_ctrl.press(PKey.enter)
+                        self._kb_ctrl.release(PKey.enter)
+                    except Exception:
+                        if PYAUTOGUI_AVAILABLE:
+                            pyautogui.press("enter")
+                elif PYAUTOGUI_AVAILABLE:
                     pyautogui.press("enter")
         self.speak(f"Typed: {text}")
+
+    def _run_confirmed_action(self, action: str, payload: str = "") -> bool:
+        """Execute a previously confirmed destructive or sensitive operation."""
+        if action == "shutdown":
+            self._set_action_label("Shutting down")
+            self.speak("Confirmed. Shutting down now.")
+            if self._is_windows:
+                self._run("shutdown /s /t 0")
+            else:
+                self._run("shutdown -h now")
+            return True
+        if action == "restart":
+            self._set_action_label("Restarting")
+            self.speak("Confirmed. Restarting now.")
+            if self._is_windows:
+                self._run("shutdown /r /t 0")
+            else:
+                self._run("reboot")
+            return True
+        if action == "empty_trash":
+            self._set_action_label("Emptying recycle bin")
+            if self._is_windows:
+                self._run('PowerShell -Command "Clear-RecycleBin -Force"')
+            else:
+                self._run("gio trash --empty")
+            self.speak("Trash emptied.")
+            return True
+        if action == "delete_macro":
+            if payload in _MACROS:
+                del _MACROS[payload]
+                _save_macros()
+                self.speak(f"Macro '{payload}' deleted.")
+            else:
+                self.speak(f"No macro named {payload}.")
+            return True
+        if action == "wifi_off":
+            self._run(
+                "nmcli radio wifi off",
+                "netsh interface set interface Wi-Fi disable",
+            )
+            self.speak("Wi-Fi off.")
+            return True
+        return False
 
     # ══════════════════════════════════════════════════════════════════════
     # Main command dispatcher
@@ -534,10 +608,25 @@ class VoiceCommandController:
         self._last_action_label = ""
         if is_stop_motionq_phrase(raw_input):
             self._pending_command = None
+            self._pending_confirmation = None
             self.dictate_mode = False
             self._set_action_label("Stopping MotionQ")
             self.speak("Stopping MotionQ.")
             return 'STOP_MOTIONQ'
+
+        if self._pending_confirmation is not None and not self.dictate_mode:
+            action, payload, deadline = self._pending_confirmation
+            norm_conf = normalize_command_text(raw_input)
+            if time.monotonic() <= deadline:
+                if norm_conf in {"confirm", "yes", "proceed", "ok", "haan", "ha", "ho", "confirm it"}:
+                    self._pending_confirmation = None
+                    return self._run_confirmed_action(action, payload)
+                if norm_conf in {"cancel", "no", "abort", "stop", "nako", "cancel it", "never mind"}:
+                    self._pending_confirmation = None
+                    self._set_action_label("Action cancelled")
+                    self.speak("Cancelled.")
+                    return True
+            self._pending_confirmation = None
 
         if self.dictate_mode:
             t_dict = normalize_command_text(raw_input)
@@ -580,7 +669,15 @@ class VoiceCommandController:
                 print("\n🟢 [DICTATION OFF] Voice commands active.\n")
                 self.speak("Dictation mode off. Voice commands active.")
                 return True
-            formatted = _deterministic_cleanup(raw_input) if "\n" not in raw_input else raw_input
+            last_engine = (
+                getattr(self._active_listener, "last_engine", None)
+                if self._active_listener is not None
+                else None
+            )
+            if last_engine == "Sarvam":
+                formatted = raw_input
+            else:
+                formatted = _deterministic_cleanup(raw_input) if "\n" not in raw_input else raw_input
             print(f"📝 [DICTATION ACTIVE — say 'stop dictation' to exit] Typing: '{formatted}'")
             self._set_action_label("Typing dictated text")
             self._type_text(formatted)
@@ -776,9 +873,9 @@ class VoiceCommandController:
         if t.startswith("delete macro "):
             name = t.replace("delete macro ", "").strip()
             if name in _MACROS:
-                del _MACROS[name]
-                _save_macros()
-                self.speak(f"Macro '{name}' deleted.")
+                self._pending_confirmation = ("delete_macro", name, time.monotonic() + 10.0)
+                self._set_action_label(f"Confirm delete macro {name}?")
+                self.speak(f"Delete macro {name}? Say confirm to proceed or cancel to abort.")
             else:
                 self.speak(f"No macro named {name}.")
             return True
@@ -891,9 +988,18 @@ class VoiceCommandController:
                 query = t[8:].strip()
             if not query:
                 return False
-            webbrowser.open(f"https://www.youtube.com/results?search_query={query.replace(' ', '+')}")
-            self.speak(f"Searching YouTube for {query}.")
+            self._search_youtube(query)
             return True
+
+        if t.startswith("play ") and t not in (
+            "play video", "play music", "play song", "play pause",
+            "play next", "play previous", "play presentation",
+        ) and not t.startswith("play macro "):
+            query = t[5:].strip()
+            query = re.sub(r"\s+(?:on|in)\s+youtube$", "", query).strip()
+            if query:
+                self._search_youtube(query)
+                return True
 
         # ── YouTube, Docs & PowerPoint hands-free workflows ────────────────
         if self._handle_youtube_docs_ppt(t):
@@ -1069,6 +1175,20 @@ class VoiceCommandController:
                 pyautogui.press("delete")
             return True
 
+        # ── Email intent before generic 'write <text>' typing ──────────────
+        if (
+            "compose email" in t
+            or "new email" in t
+            or "write email" in t
+            or "write an email" in t
+            or "draft email" in t
+            or "draft an email" in t
+        ):
+            webbrowser.open("https://mail.google.com/mail/u/0/#compose")
+            self._set_action_label("Opening email composer")
+            self.speak("Opening email composer.")
+            return True
+
         # ── Typing ─────────────────────────────────────────────────────────
         if t.startswith("type "):
             self._type_text(t[5:].strip())
@@ -1093,6 +1213,11 @@ class VoiceCommandController:
         if "close window" in t or "close app" in t:
             self._hotkey("alt", "f4")
             return True
+        if t.startswith("close ") and t not in ("close tab", "close grid"):
+            target = t[6:].strip()
+            if target:
+                self._close_target(target)
+                return True
         if "switch window" in t or "alt tab" in t:
             self._hotkey("alt", "tab")
             return True
@@ -1130,7 +1255,7 @@ class VoiceCommandController:
                 pyautogui.press("volumemute")
             self.speak("Unmuted.")
             return True
-        if "play" in t and "pause" not in t:
+        if t in ("play", "play video", "play music", "play song", "resume", "play pause"):
             if PYAUTOGUI_AVAILABLE:
                 pyautogui.press("playpause")
             return True
@@ -1274,20 +1399,14 @@ class VoiceCommandController:
             self.speak("Locking screen.")
             return True
         if "shutdown" in t or "shut down" in t:
-            self.speak("Shutting down in 5 seconds. Say cancel to abort.")
-            time.sleep(5)
-            if self._is_windows:
-                self._run("shutdown /s /t 0")
-            else:
-                self._run("shutdown -h now")
+            self._pending_confirmation = ("shutdown", "", time.monotonic() + 10.0)
+            self._set_action_label("Confirm shutdown?")
+            self.speak("Shut down this computer? Say confirm to proceed or cancel to abort.")
             return True
         if "restart" in t or "reboot" in t:
-            self.speak("Restarting in 5 seconds.")
-            time.sleep(5)
-            if self._is_windows:
-                self._run("shutdown /r /t 0")
-            else:
-                self._run("reboot")
+            self._pending_confirmation = ("restart", "", time.monotonic() + 10.0)
+            self._set_action_label("Confirm restart?")
+            self.speak("Restart this computer? Say confirm to proceed or cancel to abort.")
             return True
         if "sleep" in t and "timer" not in t:
             if self._is_windows:
@@ -1301,9 +1420,9 @@ class VoiceCommandController:
             self.speak("Wi-Fi on.")
             return True
         if "wifi off" in t or "turn off wifi" in t:
-            self._run("nmcli radio wifi off",
-                      "netsh interface set interface Wi-Fi disable")
-            self.speak("Wi-Fi off.")
+            self._pending_confirmation = ("wifi_off", "", time.monotonic() + 10.0)
+            self._set_action_label("Confirm Wi-Fi off?")
+            self.speak("Turn off Wi-Fi? Say confirm to proceed or cancel to abort.")
             return True
         if "battery" in t:
             self._report_battery()
@@ -1411,11 +1530,9 @@ class VoiceCommandController:
                 pyautogui.press("f2")
             return True
         if "empty trash" in t or "empty recycle bin" in t:
-            if self._is_windows:
-                self._run('PowerShell -Command "Clear-RecycleBin -Force"')
-            else:
-                self._run("gio trash --empty")
-            self.speak("Trash emptied.")
+            self._pending_confirmation = ("empty_trash", "", time.monotonic() + 10.0)
+            self._set_action_label("Confirm empty recycle bin?")
+            self.speak("Empty recycle bin? Say confirm to proceed or cancel to abort.")
             return True
         if "open recycle bin" in t or "open trash" in t:
             if self._is_windows:
@@ -1452,6 +1569,141 @@ class VoiceCommandController:
             except Exception:
                 pass
         return ""
+
+    def _search_youtube(self, query: str) -> None:
+        """Open YouTube search results for the spoken query."""
+        from urllib.parse import quote_plus
+
+        cleaned = " ".join((query or "").strip().split())
+        if not cleaned:
+            return
+        url = f"https://www.youtube.com/results?search_query={quote_plus(cleaned)}"
+        webbrowser.open(url)
+        self._set_action_label(f"YouTube search: {cleaned}")
+        self.speak(f"Showing YouTube videos for {cleaned}.")
+
+    def _close_target(self, target: str) -> bool:
+        """Gracefully close any matching open app/window by name."""
+        raw_target = " ".join((target or "").lower().strip().split())
+        if not raw_target:
+            return False
+
+        aliases = {
+            "notepad": ("notepad", "notepad.exe"),
+            "chrome": ("chrome", "chrome.exe"),
+            "google chrome": ("chrome", "chrome.exe"),
+            "edge": ("edge", "msedge.exe"),
+            "microsoft edge": ("edge", "msedge.exe"),
+            "firefox": ("firefox", "firefox.exe"),
+            "vscode": ("visual studio code", "Code.exe"),
+            "vs code": ("visual studio code", "Code.exe"),
+            "code": ("visual studio code", "Code.exe"),
+            "calculator": ("calculator", "CalculatorApp.exe"),
+            "calc": ("calculator", "CalculatorApp.exe"),
+            "spotify": ("spotify", "Spotify.exe"),
+            "vlc": ("vlc", "vlc.exe"),
+            "word": ("word", "WINWORD.EXE"),
+            "ms word": ("word", "WINWORD.EXE"),
+            "microsoft word": ("word", "WINWORD.EXE"),
+            "excel": ("excel", "EXCEL.EXE"),
+            "ms excel": ("excel", "EXCEL.EXE"),
+            "microsoft excel": ("excel", "EXCEL.EXE"),
+            "powerpoint": ("powerpoint", "POWERPNT.EXE"),
+            "ms powerpoint": ("powerpoint", "POWERPNT.EXE"),
+            "ppt": ("powerpoint", "POWERPNT.EXE"),
+            "paint": ("paint", "mspaint.exe"),
+            "ms paint": ("paint", "mspaint.exe"),
+            "terminal": ("terminal", "WindowsTerminal.exe"),
+            "windows terminal": ("terminal", "WindowsTerminal.exe"),
+            "cmd": ("command prompt", "cmd.exe"),
+            "command prompt": ("command prompt", "cmd.exe"),
+            "powershell": ("powershell", "powershell.exe"),
+            "whatsapp": ("whatsapp", "WhatsApp.exe"),
+            "discord": ("discord", "Discord.exe"),
+            "slack": ("slack", "slack.exe"),
+            "zoom": ("zoom", "Zoom.exe"),
+            "task manager": ("task manager", "Taskmgr.exe"),
+            "settings": ("settings", "SystemSettings.exe"),
+            "youtube": ("youtube", None),
+            "files": ("file explorer", None),
+            "file manager": ("file explorer", None),
+            "explorer": ("file explorer", None),
+            "file explorer": ("file explorer", None),
+        }
+
+        title_kw, proc_name = aliases.get(raw_target, (raw_target, None))
+        closed_any = False
+
+        # 1. Try graceful window close first via pygetwindow
+        if PYGETWINDOW_AVAILABLE:
+            try:
+                for win in gw.getAllWindows():
+                    wtitle = (win.title or "").strip()
+                    low = wtitle.lower()
+                    if not low or "motionq" in low:
+                        continue
+                    if title_kw in low or raw_target in low:
+                        try:
+                            win.close()
+                            closed_any = True
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+
+        if closed_any:
+            self._set_action_label(f"Closed {raw_target}")
+            self.speak(f"Closed {raw_target}.")
+            return True
+
+        # 2. Fallback to safe Windows process close (never kill explorer.exe shell)
+        if self._is_windows:
+            candidates = []
+            if proc_name:
+                candidates.append(proc_name)
+            elif raw_target not in ("explorer", "files", "file manager", "file explorer"):
+                clean_exe = re.sub(r"[^a-z0-9_.-]+", "", raw_target)
+                if clean_exe:
+                    candidates.append(
+                        clean_exe if clean_exe.endswith(".exe") else f"{clean_exe}.exe"
+                    )
+
+            for exe in candidates:
+                if exe.lower() == "explorer.exe":
+                    continue
+                res = subprocess.run(
+                    ["taskkill", "/IM", exe],
+                    capture_output=True,
+                    text=True,
+                    creationflags=0x08000000,
+                )
+                if res.returncode == 0:
+                    closed_any = True
+                    break
+                # UWP apps like CalculatorApp.exe / SystemSettings.exe may require /F
+                if exe in ("CalculatorApp.exe", "SystemSettings.exe"):
+                    res_f = subprocess.run(
+                        ["taskkill", "/F", "/IM", exe],
+                        capture_output=True,
+                        text=True,
+                        creationflags=0x08000000,
+                    )
+                    if res_f.returncode == 0:
+                        closed_any = True
+                        break
+        else:
+            clean_name = re.sub(r"[^a-z0-9_.-]+", "", title_kw)
+            if clean_name:
+                res = subprocess.run(["pkill", "-i", clean_name], capture_output=True)
+                closed_any = (res.returncode == 0)
+
+        if closed_any:
+            self._set_action_label(f"Closed {raw_target}")
+            self.speak(f"Closed {raw_target}.")
+            return True
+
+        self.speak(f"Could not find {raw_target} open.")
+        return True
 
     def _open_target(self, target: str) -> bool:
         if not target:
@@ -1688,9 +1940,15 @@ class VoiceCommandController:
             if PYAUTOGUI_AVAILABLE:
                 pyautogui.press("delete")
             return True
-        if t in ("start slideshow", "present slideshow", "present from beginning"):
+        if t in (
+            "start slideshow", "present slideshow", "present from beginning",
+            "start presentation", "begin presentation", "present presentation",
+            "start the presentation", "start slides", "play presentation",
+        ):
             if PYAUTOGUI_AVAILABLE:
                 pyautogui.press("f5")
+            self._set_action_label("Starting presentation")
+            self.speak("Starting presentation.")
             return True
         if t in ("present from here", "present current slide"):
             self._hotkey("shift", "f5")
@@ -1703,9 +1961,14 @@ class VoiceCommandController:
             if PYAUTOGUI_AVAILABLE:
                 pyautogui.press("pageup")
             return True
-        if t in ("end slideshow", "exit slideshow", "stop slideshow"):
+        if t in (
+            "end slideshow", "exit slideshow", "stop slideshow",
+            "end presentation", "exit presentation", "stop presentation",
+        ):
             if PYAUTOGUI_AVAILABLE:
                 pyautogui.press("escape")
+            self._set_action_label("Presentation ended")
+            self.speak("Presentation ended.")
             return True
 
         return False
@@ -2321,7 +2584,31 @@ class VoiceCommandController:
     # ══════════════════════════════════════════════════════════════════════
 
     def _build_recognizer(self, stop_flag=None, on_partial_fn=None, on_state_fn=None):
-        if WISPR_VOICE_AVAILABLE and WisprGroqListener is not None:
+        engine_mode = "hybrid"
+        groq_key = ""
+        try:
+            from motionq_config import get_config
+            cfg = get_config()
+            engine_mode = cfg.voice_engine
+            groq_key = cfg.groq_api_key
+        except Exception:
+            pass
+
+        sarvam_active = False
+        try:
+            import cloud_stt
+            sarvam_active = cloud_stt.is_sarvam_enabled()
+        except Exception:
+            sarvam_active = False
+
+        use_wispr_groq = (
+            WISPR_VOICE_AVAILABLE
+            and WisprGroqListener is not None
+            and not sarvam_active
+            and (engine_mode == "groq" or (engine_mode == "auto" and bool(groq_key)))
+        )
+
+        if use_wispr_groq:
             listener = WisprGroqListener(
                 cooldown=0.25,
                 is_muted_fn=self.is_mic_suppressed,
@@ -2345,11 +2632,19 @@ class VoiceCommandController:
                 return
 
         if ROBUST_VOSK_AVAILABLE:
-            print("📡 Using Robust Vosk (Indian accent, offline)")
+            use_cloud = engine_mode != "vosk"
+            if engine_mode == "vosk":
+                print("📡 Using Robust Vosk (forced offline mode: MOTIONQ_VOICE_ENGINE=vosk)")
+            elif sarvam_active:
+                print("📡 Using Sarvam AI (saaras:v4) primary + improved offline Vosk fallback")
+            else:
+                print("📡 Using Robust Vosk (offline model/ — set SARVAM_API_KEY for Sarvam primary)")
             listener = RobustVoskListener(
                 cooldown=0.25,
+                model_name="model",
                 is_muted_fn=self.is_mic_suppressed,
                 is_dictating_fn=lambda: self.dictate_mode,
+                use_cloud_stt=use_cloud,
                 diagnostics=self.diagnostics,
             )
             if listener.ready:
@@ -2358,6 +2653,7 @@ class VoiceCommandController:
                     listener.listen(
                         stop_event=stop_flag,
                         on_partial_fn=on_partial_fn,
+                        on_state_fn=on_state_fn,
                     )
                 ) as stream_gen:
                     for text in stream_gen:

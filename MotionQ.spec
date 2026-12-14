@@ -126,6 +126,10 @@ hiddenimports = [
     "PIL",
     "PIL.Image",
     "voice_captions",
+    "cloud_stt",
+    "motionq_config",
+    "windows_automation",
+    "wispr_voice",
 ]
 
 

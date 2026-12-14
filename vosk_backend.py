@@ -47,6 +47,13 @@ except ImportError:
     VOSK_AVAILABLE = False
     print("⚠️  vosk not installed — run: pip install vosk")
 
+try:
+    import cloud_stt
+    CLOUD_STT_AVAILABLE = True
+except ImportError:
+    cloud_stt = None
+    CLOUD_STT_AVAILABLE = False
+
 # ── Resource & Model paths ────────────────────────────────────────────────────
 
 def resolve_resource_path(relative_path: str) -> str:
@@ -111,21 +118,23 @@ SAMPLE_RATE = 16000
 #   with a bounded queue (128 items ≈ 6.4 s) to avoid unbounded lag accumulation.
 DEFAULT_BLOCKSIZE                   = 800
 DEFAULT_SILENCE_TIMEOUT_SEC         = 0.50
-DEFAULT_PRE_BUFFER_CHUNKS           = 10
+DEFAULT_PRE_BUFFER_CHUNKS           = 14
 DEFAULT_QUEUE_MAXSIZE               = 128
 DEFAULT_MODE_CONFIDENCE             = 0.70
 
-# Tuned real-time parameters for SmartListener (benchmarked across 450/400/375/350 ms):
-#   25 ms block (400 samples) + 400 ms silence timeout + 500 ms pre-speech ring buffer (20 chunks)
-#   + 256-item bounded queue (6.4 s headroom) + 2.5 s pending incomplete-command window
-#   + 200 ms reactive free-text settle window (prevents hesitation fragmentation).
+# Tuned real-time parameters for SmartListener (Sarvam primary + improved Vosk fallback):
+#   25 ms block (400 samples) + 520 ms command silence (1150 ms dictation silence)
+#   + 500 ms pre-speech ring buffer (20 chunks) + 512-item bounded queue (12.8 s headroom)
+#   + 25 s max utterance (within Sarvam's 30 s REST limit).
 DEFAULT_COMMAND_BLOCKSIZE           = 400
-DEFAULT_COMMAND_SILENCE_TIMEOUT_SEC = 0.400
+DEFAULT_COMMAND_SILENCE_TIMEOUT_SEC = 0.520
+DEFAULT_DICTATE_SILENCE_TIMEOUT_SEC = 1.150
 DEFAULT_COMMAND_PRE_BUFFER_CHUNKS   = 20
-DEFAULT_COMMAND_QUEUE_MAXSIZE       = 256
+DEFAULT_COMMAND_QUEUE_MAXSIZE       = 512
 DEFAULT_MAX_UTTERANCE_SEC           = 6.0
-DEFAULT_PENDING_COMMAND_TIMEOUT_SEC = 2.5
-DEFAULT_FREE_TEXT_SETTLE_SEC        = 0.20
+DEFAULT_COMMAND_MAX_UTTERANCE_SEC   = 25.0
+DEFAULT_PENDING_COMMAND_TIMEOUT_SEC = 1.8
+DEFAULT_FREE_TEXT_SETTLE_SEC        = 0.0
 
 _MODEL_CACHE: dict[str, "Model"] = {}
 _MODEL_CACHE_LOCK = threading.Lock()
@@ -189,6 +198,12 @@ KNOWN_ARGS = {
         "keyboard", "magnifier", "bookmarks", "trash", "recycle bin",
         "inbox", "find",
     ],
+    "close": [
+        "notepad", "calculator", "terminal", "files", "spotify", "vscode",
+        "vlc", "zoom", "discord", "slack", "settings", "chrome", "firefox",
+        "edge", "word", "excel", "powerpoint", "paint", "explorer",
+        "task manager", "youtube", "whatsapp",
+    ],
     "search": [
         # free-form — keep as-is, no correction
     ],
@@ -237,7 +252,7 @@ COMMAND_PREFIXES = {
     "last closed tab", "reopen tab", "restore tab",
     "pin tab", "duplicate tab", "mute tab", "list tabs", "show tabs",
     "clear clipboard", "empty clipboard", "show clipboard",
-    "clipboard history", "copy all",
+    "clipboard history", "copy all", "copy text", "copy this", "copy selection",
     "scroll up", "scroll down", "page up", "page down",
     "scroll top", "go top", "scroll bottom", "go bottom",
     "left click", "right click", "double click", "middle click",
@@ -274,9 +289,9 @@ COMMAND_PREFIXES = {
     "new doc", "new sheet", "new presentation",
     "new google doc", "new google sheet", "new google slide",
     # ── universal hands-free workflows (YouTube, Docs, PPT, Tests, Overlays) ──
-    "stop motionq", "stop motion q", "stop motion cue",
-    "exit motionq", "exit motion q", "exit motion cue",
-    "quit motionq", "quit motion q", "quit motion cue",
+    "stop motion", "stop motionq", "stop motion q", "stop motion cue", "stop motionq q",
+    "exit motion", "exit motionq", "exit motion q", "exit motion cue", "exit motionq q",
+    "quit motion", "quit motionq", "quit motion q", "quit motion cue", "quit motionq q",
     "show numbers", "show labels", "hide numbers", "hide labels",
     "show grid", "hide grid", "close grid", "refresh apps",
     "next field", "previous field", "next question", "previous question", "check box",
@@ -285,12 +300,14 @@ COMMAND_PREFIXES = {
     "bold", "italic", "underline", "bullet list", "numbered list",
     "new paragraph", "new line", "align left", "align center", "align right",
     "new slide", "duplicate slide", "delete slide",
-    "start slideshow", "next slide", "previous slide", "end slideshow",
+    "start slideshow", "start presentation", "begin presentation",
+    "next slide", "previous slide", "end slideshow", "end presentation", "stop presentation",
 
     # ── variable-argument prefixes ────────────────────────────────────────────
     # Everything AFTER the prefix is the dynamic argument.
     "stop", "exit", "quit", "face", "back", "back to",  # held heads for two/three-word exit commands
     "open",           # open notepad / open youtube / open downloads / open any installed app
+    "close",          # close notepad / close chrome / close any app
     "search",         # search for cats / search python tutorials
     "youtube",        # youtube lo-fi music
     "type",           # type hello world
@@ -331,13 +348,11 @@ INCOMPLETE_PREFIXES = {
     "stop",
     "exit",
     "quit",
-    "stop motion",
-    "exit motion",
-    "quit motion",
     "face",
     "back",
     "back to",
     "open",
+    "close",
     "search",
     "search for",
     "youtube",
@@ -388,13 +403,10 @@ INCOMPLETE_PREFIXES = {
 CLOSED_COMPOUND_HEADS = {
     "stop":    {
         "stop voice", "stop dictation", "stop dictating", "stop recording", "stop macro",
-        "stop motionq", "stop motion q", "stop motion cue",
+        "stop motion", "stop motionq", "stop motion q", "stop motion cue",
     },
-    "exit":    {"exit voice", "exit dictation", "exit motionq", "exit motion q", "exit motion cue"},
-    "quit":    {"quit voice", "quit motionq", "quit motion q", "quit motion cue"},
-    "stop motion": {"stop motion q", "stop motion cue"},
-    "exit motion": {"exit motion q", "exit motion cue"},
-    "quit motion": {"quit motion q", "quit motion cue"},
+    "exit":    {"exit voice", "exit dictation", "exit motion", "exit motionq", "exit motion q", "exit motion cue"},
+    "quit":    {"quit voice", "quit motion", "quit motionq", "quit motion q", "quit motion cue"},
     "face":    {"face control"},
     "back":    {"back to face"},
     "back to": {"back to face"},
@@ -547,24 +559,44 @@ def _download_model() -> bool:
 
 # ── Shared audio mixin ────────────────────────────────────────────────────────
 
+class _CompositeStopEvent:
+    """Thread-safe combined stop signal."""
+
+    def __init__(self, *events):
+        self._events = [e for e in events if e is not None]
+
+    def is_set(self) -> bool:
+        return any(e.is_set() for e in self._events)
+
+
 class _AudioMixin:
     def _init_audio(
         self,
         blocksize: int = DEFAULT_BLOCKSIZE,
         silence_timeout_sec: float = DEFAULT_SILENCE_TIMEOUT_SEC,
+        dictate_silence_timeout_sec: float | None = None,
         pre_buffer_chunks: int = DEFAULT_PRE_BUFFER_CHUNKS,
         queue_maxsize: int = DEFAULT_QUEUE_MAXSIZE,
         max_utterance_sec: float = DEFAULT_MAX_UTTERANCE_SEC,
         is_muted_fn=None,
+        is_dictating_fn=None,
         diagnostics: bool = True,
     ):
-        self._blocksize            = int(blocksize)
-        self._silence_timeout      = int(SAMPLE_RATE * silence_timeout_sec)
-        self._max_utterance_frames = int(SAMPLE_RATE * max_utterance_sec)
-        self._pre_buffer_chunks    = int(pre_buffer_chunks)
-        self._queue_maxsize        = int(queue_maxsize)
-        self._is_muted_fn          = is_muted_fn
-        self.diagnostics           = bool(diagnostics)
+        self._blocksize               = int(blocksize)
+        self._silence_timeout         = int(SAMPLE_RATE * silence_timeout_sec)
+        self._dictate_silence_timeout = int(
+            SAMPLE_RATE * (
+                dictate_silence_timeout_sec
+                if dictate_silence_timeout_sec is not None
+                else silence_timeout_sec
+            )
+        )
+        self._max_utterance_frames    = int(SAMPLE_RATE * max_utterance_sec)
+        self._pre_buffer_chunks       = int(pre_buffer_chunks)
+        self._queue_maxsize           = int(queue_maxsize)
+        self._is_muted_fn             = is_muted_fn
+        self._is_dictating_fn         = is_dictating_fn
+        self.diagnostics              = bool(diagnostics)
 
         self._audio_q              = queue.Queue(maxsize=self._queue_maxsize)
         self._noise_floor          = 0.005
@@ -624,13 +656,23 @@ class _AudioMixin:
                 except queue.Full:
                     pass
 
-    def _consume_audio_pcm(self, chunk):
+    def _encode_boosted_pcm(self, chunk) -> bytes:
+        """Convert float32 audio to int16 PCM, gently boosting low-volume speech."""
+        arr = np.asarray(chunk, dtype=np.float32)
+        peak = float(np.max(np.abs(arr))) if arr.size else 0.0
+        speech_gate = max(self._noise_floor * 2.0, 0.005)
+        if speech_gate < peak < 0.22:
+            arr = arr * min(6.0, 0.25 / peak)
+        return (np.clip(arr, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
+
+    def _consume_audio_pcm(self, chunk) -> bytes:
         """Feed one float32 chunk into KaldiRecognizer and preserve intermediate finals."""
-        pcm = (np.clip(chunk, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
+        pcm = self._encode_boosted_pcm(chunk)
         if self._rec.AcceptWaveform(pcm):
             part = json.loads(self._rec.Result())
             if part.get("text") or part.get("result"):
                 self._utterance_parts.append(part)
+        return pcm
 
     def _finalize_utterance(self) -> tuple[str, list[dict]]:
         """Collect all intermediate + final recognition parts and reset decoder state."""
@@ -681,6 +723,14 @@ class _AudioMixin:
             return False
         if stop_event is not None and stop_event.is_set():
             return False
+        # Wait briefly for any startup TTS announcement to finish before sampling room noise.
+        if self._is_muted_fn is not None and self._is_muted_fn():
+            wait_until = time.time() + 6.0
+            while self._is_muted_fn() and time.time() < wait_until:
+                if stop_event is not None and stop_event.is_set():
+                    return False
+                time.sleep(0.05)
+
         print(f"🎤 Calibrating noise floor ({seconds:.1f}s — stay quiet) …")
         samples = []
 
@@ -702,6 +752,7 @@ class _AudioMixin:
             thr = self._noise_floor * self._silence_factor
             print(f"✅ Noise floor: {self._noise_floor:.4f} | Threshold: {thr:.4f}\n")
         else:
+            self._noise_floor = max(self._min_noise_floor, 0.0020)
             print(f"ℹ️  Startup audio muted/silent — using adaptive noise floor {self._noise_floor:.4f}\n")
         return True
 
@@ -755,7 +806,13 @@ class _AudioMixin:
             self._silent_frames += frames
             self._speech_frames += frames
             self._enqueue_safe("AUDIO", indata.copy(), now)
-            if self._silent_frames >= self._silence_timeout or (
+            dictating_now = (
+                self._is_dictating_fn is not None and self._is_dictating_fn()
+            )
+            active_silence_timeout = (
+                self._dictate_silence_timeout if dictating_now else self._silence_timeout
+            )
+            if self._silent_frames >= active_silence_timeout or (
                 self._max_utterance_frames > 0 and self._speech_frames >= self._max_utterance_frames
             ):
                 eos_ts = self._last_speech_ts or now
@@ -1057,21 +1114,24 @@ class SmartListener(_AudioMixin):
     def __init__(
         self,
         cooldown: float = 0.25,
-        model_name: str = "model-en-in",
+        model_name: str = "model",
         blocksize: int = DEFAULT_COMMAND_BLOCKSIZE,
         silence_timeout_sec: float = DEFAULT_COMMAND_SILENCE_TIMEOUT_SEC,
+        dictate_silence_timeout_sec: float = DEFAULT_DICTATE_SILENCE_TIMEOUT_SEC,
         pre_buffer_chunks: int | None = None,
         queue_maxsize: int | None = None,
-        max_utterance_sec: float = DEFAULT_MAX_UTTERANCE_SEC,
+        max_utterance_sec: float = DEFAULT_COMMAND_MAX_UTTERANCE_SEC,
         pending_timeout_sec: float = DEFAULT_PENDING_COMMAND_TIMEOUT_SEC,
         free_text_settle_sec: float = DEFAULT_FREE_TEXT_SETTLE_SEC,
         is_muted_fn=None,
         is_dictating_fn=None,
+        use_cloud_stt: bool = True,
         diagnostics: bool = True,
     ):
         self.ready                = False
         self.cooldown             = cooldown
         self.model_name           = model_name
+        self._use_cloud_stt       = bool(use_cloud_stt)
         self._is_dictating_fn     = is_dictating_fn
         self._pending_timeout_sec = float(pending_timeout_sec)
         self._settle_sec          = float(free_text_settle_sec)
@@ -1087,6 +1147,7 @@ class SmartListener(_AudioMixin):
         self._session_t0          = time.perf_counter()
         self.utterance_log        = deque(maxlen=50)
         self.last_diagnostics     = None
+        self.last_engine          = None
 
         bs = int(blocksize)
         if pre_buffer_chunks is None:
@@ -1097,10 +1158,12 @@ class SmartListener(_AudioMixin):
         self._init_audio(
             blocksize=bs,
             silence_timeout_sec=silence_timeout_sec,
+            dictate_silence_timeout_sec=dictate_silence_timeout_sec,
             pre_buffer_chunks=pre_buffer_chunks,
             queue_maxsize=queue_maxsize,
             max_utterance_sec=max_utterance_sec,
             is_muted_fn=is_muted_fn,
+            is_dictating_fn=is_dictating_fn,
             diagnostics=diagnostics,
         )
         self._single = {p for p in COMMAND_PREFIXES if len(p.split()) == 1}
@@ -1122,6 +1185,36 @@ class SmartListener(_AudioMixin):
         self._rec.AcceptWaveform(b"\x00" * (self._blocksize * 2))
         if hasattr(self._rec, "Reset"):
             self._rec.Reset()
+
+        # Grammar-constrained recognizer using 'model/' (same acoustic model that
+        # powers mode switching) for accurate fixed commands & dictation exit.
+        self._grammar_model = (
+            get_cached_vosk_model("model", allow_download=False) or self._model
+        )
+        grammar_cmds = set(FIXED_COMPLETE_COMMANDS)
+        for prefix, args in KNOWN_ARGS.items():
+            for arg in args:
+                grammar_cmds.add(f"{prefix} {arg}")
+        self._command_grammar = sorted(grammar_cmds) + ["[unk]"]
+        try:
+            self._grammar_rec = KaldiRecognizer(
+                self._grammar_model, SAMPLE_RATE, json.dumps(self._command_grammar)
+            )
+            self._grammar_rec.SetWords(True)
+        except Exception:
+            self._grammar_rec = None
+
+        dictate_exit_grammar = sorted(DICTATE_COMPOUND_EXIT_COMMANDS | {
+            "stop motion", "exit motion", "quit motion",
+        }) + ["[unk]"]
+        try:
+            self._dictate_exit_rec = KaldiRecognizer(
+                self._grammar_model, SAMPLE_RATE, json.dumps(dictate_exit_grammar)
+            )
+            self._dictate_exit_rec.SetWords(True)
+        except Exception:
+            self._dictate_exit_rec = None
+
         self.ready = True
         print(
             f"✅ SmartListener ready (model='{self.model_name}', "
@@ -1136,6 +1229,58 @@ class SmartListener(_AudioMixin):
             else:
                 self._rec = KaldiRecognizer(self._model, SAMPLE_RATE)
                 self._rec.SetWords(True)
+            if getattr(self, "_grammar_rec", None) is not None and hasattr(self._grammar_rec, "Reset"):
+                self._grammar_rec.Reset()
+            if getattr(self, "_dictate_exit_rec", None) is not None and hasattr(self._dictate_exit_rec, "Reset"):
+                self._dictate_exit_rec.Reset()
+
+    def _decode_with_grammar(
+        self,
+        pcm_bytes: bytes,
+        rec=None,
+        min_multi_conf: float = 0.45,
+        min_avg_conf: float = 0.55,
+        min_single_conf: float = 0.55,
+    ) -> tuple[str | None, float | None]:
+        """Decode utterance PCM using a constrained Vosk grammar recognizer."""
+        if rec is None:
+            rec = getattr(self, "_grammar_rec", None)
+        min_bytes = int(0.18 * SAMPLE_RATE) * 2
+        if rec is None or not pcm_bytes or len(pcm_bytes) < min_bytes:
+            return None, None
+        if hasattr(rec, "Reset"):
+            rec.Reset()
+        step = 4000
+        for off in range(0, len(pcm_bytes), step):
+            rec.AcceptWaveform(pcm_bytes[off:off + step])
+        res = json.loads(rec.FinalResult())
+        if hasattr(rec, "Reset"):
+            rec.Reset()
+
+        text = normalize_command_text(res.get("text", ""))
+        if not text or "[unk]" in text.split():
+            return None, None
+        if text in STANDALONE_MODE_WORDS:
+            return None, None
+
+        word_results = res.get("result") or []
+        confs = [float(w["conf"]) for w in word_results if "conf" in w]
+        min_conf = min(confs) if confs else None
+        avg_conf = (sum(confs) / len(confs)) if confs else None
+        is_single = len(text.split()) == 1
+        if min_conf is not None:
+            if is_single and min_conf < min_single_conf:
+                return None, min_conf
+            if not is_single and (
+                min_conf < min_multi_conf
+                or (avg_conf is not None and avg_conf < min_avg_conf)
+            ):
+                return None, min_conf
+
+        fixed = _apply_phonetic_fixes(text, verbose=False)
+        if not self._is_valid(fixed) or is_incomplete_command(fixed):
+            return None, min_conf
+        return self._fuzzy_correct(fixed), min_conf
 
     def _fuzzy_correct(self, text: str) -> str:
         """
@@ -1281,19 +1426,21 @@ class SmartListener(_AudioMixin):
             return frag
         return f"{base} {frag}"
 
-    def _probe_new_command_start(self, raw_norm: str) -> tuple[str | None, str | None]:
+    def _probe_new_command_start(
+        self, raw_norm: str, use_phonetic_fixes: bool = True
+    ) -> tuple[str | None, str | None]:
         """
         Check whether raw_norm begins a self-contained command or a new incomplete head.
         Returns (new_incomplete_head, independent_complete_cmd).
         """
-        is_ambig = raw_norm in AMBIGUOUS_SINGLE_FIX_SOURCES
+        is_ambig = (not use_phonetic_fixes) or (raw_norm in AMBIGUOUS_SINGLE_FIX_SOURCES)
         fixed_candidate = raw_norm if is_ambig else _apply_phonetic_fixes(raw_norm, verbose=False)
         if is_incomplete_command(fixed_candidate):
             return fixed_candidate, None
         if is_independent_command(raw_norm):
-            return None, self._fuzzy_correct(raw_norm)
+            return None, (self._fuzzy_correct(raw_norm) if use_phonetic_fixes else raw_norm)
         if fixed_candidate != raw_norm and is_independent_command(fixed_candidate):
-            return None, self._fuzzy_correct(fixed_candidate)
+            return None, (self._fuzzy_correct(fixed_candidate) if use_phonetic_fixes else fixed_candidate)
         return None, None
 
     def _resolve_command_utterance(
@@ -1301,6 +1448,7 @@ class SmartListener(_AudioMixin):
         raw_text: str,
         utterance_start_ts: float = 0.0,
         word_results: list[dict] | None = None,
+        use_phonetic_fixes: bool = True,
     ) -> tuple[str | None, bool]:
         """
         Resolve one finalized non-dictation utterance, holding incomplete prefixes
@@ -1331,9 +1479,15 @@ class SmartListener(_AudioMixin):
                             )
                             self._record_utterance(raw_norm, "ignored_low_conf_mode", merged=False, dispatched=None)
                             return None, False
+                elif not use_phonetic_fixes:
+                    # Reject bare single words ('eye', 'smile', 'head', 'keyboard') from
+                    # cloud transcripts without explicit switch intent; require 'eye mode' etc.
+                    print(f"🚫 Rejected bare mode word without switch phrase: {raw_norm!r}")
+                    self._record_utterance(raw_norm, "ignored_bare_mode", merged=False, dispatched=None)
+                    return None, False
                 return raw_norm, False
 
-            cmd = _apply_phonetic_fixes(raw_norm)
+            cmd = _apply_phonetic_fixes(raw_norm) if use_phonetic_fixes else raw_norm
             if not self._is_valid(cmd):
                 print(f"🚫 Ignored (no prefix match): '{cmd}'")
                 self._record_utterance(raw_norm, "ignored", merged=False, dispatched=None)
@@ -1347,7 +1501,7 @@ class SmartListener(_AudioMixin):
                 )
                 self._record_utterance(raw_norm, "held_pending", merged=False, dispatched=None)
                 return None, False
-            return self._fuzzy_correct(cmd), False
+            return (self._fuzzy_correct(cmd) if use_phonetic_fixes else cmd), False
 
         pending = self._pending_command
         remaining_deadline = self._pending_deadline
@@ -1356,8 +1510,9 @@ class SmartListener(_AudioMixin):
         if raw_norm.startswith(pending + " ") and not is_incomplete_command(raw_norm):
             self._pending_command = None
             self._pending_deadline = 0.0
-            cmd = _apply_phonetic_fixes(raw_norm) if pending not in FREE_TEXT_PREFIXES else raw_norm
-            cmd = self._fuzzy_correct(cmd) if pending not in FREE_TEXT_PREFIXES else cmd
+            apply_fixes = use_phonetic_fixes and (pending not in FREE_TEXT_PREFIXES)
+            cmd = _apply_phonetic_fixes(raw_norm) if apply_fixes else raw_norm
+            cmd = self._fuzzy_correct(cmd) if apply_fixes else cmd
             if not self._is_valid(cmd):
                 print(f"🚫 Ignored (no prefix match): '{cmd}'")
                 self._record_utterance(raw_norm, "ignored", merged=False, dispatched=None)
@@ -1382,7 +1537,7 @@ class SmartListener(_AudioMixin):
             self._record_utterance(raw_norm, "extended_pending", merged=True, dispatched=None)
             return None, True
 
-        new_head, indep = self._probe_new_command_start(raw_norm)
+        new_head, indep = self._probe_new_command_start(raw_norm, use_phonetic_fixes=use_phonetic_fixes)
         if new_head is not None:
             # Special case: "back" + "to face" forms valid "back to face" directly
             if pending in CLOSED_COMPOUND_HEADS and is_valid_compound_completion(pending, staged):
@@ -1407,7 +1562,7 @@ class SmartListener(_AudioMixin):
         # Otherwise complete the held incomplete prefix with this continuation argument
         self._pending_command = None
         self._pending_deadline = 0.0
-        if pending in FREE_TEXT_PREFIXES:
+        if not use_phonetic_fixes or pending in FREE_TEXT_PREFIXES:
             combined = staged
         elif pending in CLOSED_COMPOUND_HEADS:
             combined = _apply_phonetic_fixes(staged, verbose=False)
@@ -1431,9 +1586,10 @@ class SmartListener(_AudioMixin):
         raw_for_diag: str,
         outcome: str,
         merged: bool,
+        ignore_cooldown: bool = False,
     ) -> str | None:
         now = time.time()
-        if now - last_yield_ref[0] < self.cooldown:
+        if not ignore_cooldown and (now - last_yield_ref[0] < self.cooldown):
             print(f"⏳ Cooldown — ignored: '{text}'")
             self._record_utterance(raw_for_diag, "cooldown_ignored", merged=merged, dispatched=None)
             return None
@@ -1445,7 +1601,307 @@ class SmartListener(_AudioMixin):
         print(f"✅ COMMAND: '{text}'")
         return text
 
-    def listen(self, stop_event=None, calibrate_first: bool = True, on_partial_fn=None):
+    def _should_use_sarvam(self) -> bool:
+        return bool(
+            self._use_cloud_stt
+            and CLOUD_STT_AVAILABLE
+            and cloud_stt.is_sarvam_enabled()
+        )
+
+    def _process_vosk_utterance(
+        self,
+        pcm_snapshot: bytes,
+        raw_text: str,
+        word_results: list[dict],
+        base_metrics: dict,
+        start_ts_snapshot: float,
+        dictating: bool,
+        last_yield_ref: list[float],
+        stop_event,
+        on_state_fn=None,
+        flush_settling_fn=None,
+    ) -> tuple[str | None, bool]:
+        """Run the improved offline Vosk pipeline (grammar-first + free-form + dictation exit)."""
+        self.last_engine = "Vosk"
+        base_metrics = dict(base_metrics)
+        base_metrics["engine"] = "Vosk"
+
+        if dictating:
+            self._pending_command = None
+            self._pending_deadline = 0.0
+            self._settling_command = None
+
+            exit_cmd, exit_conf = self._decode_with_grammar(
+                pcm_snapshot,
+                rec=getattr(self, "_dictate_exit_rec", None),
+                min_multi_conf=0.45,
+                min_avg_conf=0.50,
+                min_single_conf=0.65,
+            )
+            if exit_cmd:
+                self._dictate_pending = None
+                conf_str = f"{exit_conf:.2f}" if exit_conf is not None else "N/A"
+                print(f"🎯 Dictation exit grammar: '{raw_text}' → '{exit_cmd}' (conf={conf_str})")
+                return self._emit_ready_command(
+                    exit_cmd, base_metrics, last_yield_ref, stop_event, raw_text,
+                    "dictation_exit_grammar", False, ignore_cooldown=True,
+                ), False
+
+            raw_norm = normalize_command_text(raw_text)
+            if not raw_norm:
+                return None, False
+
+            if self._dictate_pending is not None:
+                head = self._dictate_pending
+                self._dictate_pending = None
+                self._dictate_deadline = 0.0
+                self._dictate_metrics = {}
+                combo = f"{head} {raw_norm}"
+                if combo in DICTATE_COMPOUND_EXIT_COMMANDS:
+                    return self._emit_ready_command(
+                        combo, base_metrics, last_yield_ref, stop_event, raw_norm,
+                        "merged_pending", True, ignore_cooldown=True,
+                    ), False
+                return self._emit_ready_command(
+                    combo, base_metrics, last_yield_ref, stop_event, raw_norm,
+                    "dictation", True, ignore_cooldown=True,
+                ), False
+
+            if raw_norm in {"stop", "exit", "quit"}:
+                self._dictate_pending = raw_norm
+                self._dictate_deadline = time.perf_counter() + min(1.2, self._pending_timeout_sec)
+                self._dictate_metrics = base_metrics
+                self._record_utterance(raw_norm, "held_pending", merged=False, dispatched=None)
+                return None, False
+
+            return self._emit_ready_command(
+                raw_norm, base_metrics, last_yield_ref, stop_event, raw_norm,
+                "dictation", False, ignore_cooldown=True,
+            ), False
+
+        # Non-dictation offline Vosk path
+        self._dictate_pending = None
+        raw_norm = normalize_command_text(raw_text)
+        is_free_text_raw = any(
+            raw_norm == p or raw_norm.startswith(p + " ")
+            for p in FREE_TEXT_PREFIXES
+        ) or (
+            raw_norm.startswith("play ")
+            and raw_norm not in ("play", "play video", "play music", "play song")
+        )
+
+        if (
+            self._pending_command is None
+            and self._settling_command is None
+            and not is_free_text_raw
+        ):
+            g_cmd, g_conf = self._decode_with_grammar(
+                pcm_snapshot,
+                min_multi_conf=0.50,
+                min_avg_conf=0.60,
+                min_single_conf=0.65,
+            )
+            if g_cmd:
+                conf_str = f"{g_conf:.2f}" if g_conf is not None else "N/A"
+                print(f"🎯 Grammar match: '{raw_norm}' → '{g_cmd}' (conf={conf_str})")
+                return self._emit_ready_command(
+                    g_cmd, base_metrics, last_yield_ref, stop_event, g_cmd, "grammar_match", False
+                ), False
+
+        if not raw_norm:
+            if self._pending_command is None:
+                g_cmd, g_conf = self._decode_with_grammar(pcm_snapshot)
+                if g_cmd:
+                    conf_str = f"{g_conf:.2f}" if g_conf is not None else "N/A"
+                    print(f"🎯 Grammar rescue: '' → '{g_cmd}' (conf={conf_str})")
+                    return self._emit_ready_command(
+                        g_cmd, base_metrics, last_yield_ref, stop_event, g_cmd, "grammar_rescue", False
+                    ), False
+            return None, False
+
+        extra_flushed = None
+        if self._settling_command is not None:
+            new_head, indep = self._probe_new_command_start(raw_norm)
+            if new_head is not None or indep is not None:
+                if flush_settling_fn is not None:
+                    extra_flushed = flush_settling_fn(force=True)
+            else:
+                merged_text = self._merge_free_text_continuation(self._settling_command, raw_norm)
+                self._settling_command = merged_text
+                self._settle_metrics = base_metrics
+                self._settle_merges += 1
+                self._record_utterance(raw_norm, "merged_continuation", merged=True, dispatched=None)
+                if self._settle_merges < 2 and self._settle_sec > 0:
+                    self._settle_deadline = time.perf_counter() + min(0.15, self._settle_sec)
+                    return None, False
+                if flush_settling_fn is not None:
+                    return flush_settling_fn(force=True), False
+                return None, False
+
+        resolved, was_merged = self._resolve_command_utterance(
+            raw_text, start_ts_snapshot, word_results=word_results, use_phonetic_fixes=True
+        )
+        if not resolved:
+            if self._pending_command is None:
+                g_cmd, g_conf = self._decode_with_grammar(pcm_snapshot)
+                if g_cmd:
+                    conf_str = f"{g_conf:.2f}" if g_conf is not None else "N/A"
+                    print(f"🎯 Grammar rescue: '{raw_norm}' → '{g_cmd}' (conf={conf_str})")
+                    resolved = g_cmd
+                    was_merged = False
+            if not resolved:
+                if self._pending_command is None and on_state_fn is not None:
+                    on_state_fn("unrecognized")
+                return extra_flushed, False
+
+        if self._settle_sec > 0 and self._is_free_text_settle_candidate(resolved):
+            self._settling_command = resolved
+            self._settle_deadline = time.perf_counter() + self._settle_sec
+            self._settle_merges = 1 if was_merged else 0
+            self._settle_metrics = base_metrics
+            self._record_utterance(raw_norm, "settling", merged=was_merged, dispatched=None)
+            return extra_flushed, False
+
+        outcome = "merged_pending" if was_merged else "accepted"
+        emitted = self._emit_ready_command(
+            resolved, base_metrics, last_yield_ref, stop_event, raw_norm, outcome, was_merged
+        )
+        return emitted, (extra_flushed is not None)
+
+    def _process_completed_utterance(
+        self,
+        chunks_snapshot: list,
+        pcm_snapshot: bytes,
+        vosk_raw: str,
+        vosk_words: list[dict],
+        vosk_ms: float,
+        q_wait_snapshot: float,
+        start_ts_snapshot: float,
+        eos_ts: float,
+        q_backlog: int,
+        dictating: bool,
+        last_yield_ref: list[float],
+        stop_event,
+        on_state_fn=None,
+        flush_settling_fn=None,
+    ) -> list[str]:
+        """Process one finalized utterance: Sarvam primary, improved Vosk fallback."""
+        outputs: list[str] = []
+        base_metrics = {
+            "engine": "Vosk",
+            "eos_ts": eos_ts,
+            "decode_ms": vosk_ms,
+            "max_queue_wait_ms": q_wait_snapshot,
+            "queue_backlog": q_backlog,
+        }
+
+        if self._should_use_sarvam() and chunks_snapshot:
+            if on_state_fn is not None:
+                on_state_fn("processing")
+            s_t0 = time.perf_counter()
+            sarvam_text, st, _meta = cloud_stt.transcribe_with_status(
+                chunks_snapshot, rate=SAMPLE_RATE
+            )
+            sarvam_ms = (time.perf_counter() - s_t0) * 1000.0
+
+            if sarvam_text:
+                self.last_engine = "Sarvam"
+                s_metrics = dict(base_metrics)
+                s_metrics["engine"] = "Sarvam"
+                s_metrics["decode_ms"] = sarvam_ms
+                print(f"🎙️  [Sarvam | {sarvam_ms:.0f}ms] Heard: {sarvam_text!r}")
+
+                if dictating:
+                    self._pending_command = None
+                    self._pending_deadline = 0.0
+                    self._settling_command = None
+                    self._dictate_pending = None
+                    cand_cmd = cloud_stt.to_command(sarvam_text)
+                    if cand_cmd in DICTATE_COMPOUND_EXIT_COMMANDS or cand_cmd == "stop motionq":
+                        emitted = self._emit_ready_command(
+                            cand_cmd, s_metrics, last_yield_ref, stop_event,
+                            sarvam_text, "sarvam_dictation_exit", False, ignore_cooldown=True,
+                        )
+                    else:
+                        emitted = self._emit_ready_command(
+                            sarvam_text.strip(), s_metrics, last_yield_ref, stop_event,
+                            sarvam_text, "sarvam_dictation", False, ignore_cooldown=True,
+                        )
+                    if emitted is not None:
+                        outputs.append(emitted)
+                    return outputs
+
+                # Non-dictation Sarvam command resolution (no Vosk phonetic/fuzzy rewrites)
+                self._dictate_pending = None
+                cmd_norm = cloud_stt.to_command(sarvam_text)
+                if cmd_norm != normalize_command_text(sarvam_text):
+                    print(f"🔀 [to_command] {sarvam_text!r} → {cmd_norm!r}")
+
+                if not cmd_norm:
+                    if on_state_fn is not None:
+                        on_state_fn("unrecognized")
+                    return outputs
+
+                if cmd_norm in NOISE_FILLER_TOKENS if "NOISE_FILLER_TOKENS" in globals() else False:
+                    self._record_utterance(cmd_norm, "ignored_filler", merged=False, dispatched=None)
+                    return outputs
+
+                if self._settling_command is not None:
+                    flushed = flush_settling_fn(force=True) if flush_settling_fn else None
+                    if flushed is not None:
+                        outputs.append(flushed)
+
+                resolved, was_merged = self._resolve_command_utterance(
+                    cmd_norm,
+                    start_ts_snapshot,
+                    word_results=None,
+                    use_phonetic_fixes=False,
+                )
+                if resolved:
+                    outcome = "sarvam_merged" if was_merged else "sarvam_accepted"
+                    emitted = self._emit_ready_command(
+                        resolved, s_metrics, last_yield_ref, stop_event,
+                        sarvam_text, outcome, was_merged,
+                    )
+                    if emitted is not None:
+                        outputs.append(emitted)
+                elif self._pending_command is None and on_state_fn is not None:
+                    on_state_fn("unrecognized")
+                return outputs
+
+            # Sarvam returned no usable transcript (empty, timeout, error, low_confidence)
+            engine_mode = cloud_stt.get_voice_engine_mode()
+            if engine_mode == "sarvam":
+                print(f"↩️  Sarvam ({st}) — Sarvam-only mode, skipping Vosk fallback")
+                if on_state_fn is not None:
+                    on_state_fn("unrecognized")
+                return outputs
+            print(f"↩️  Sarvam ({st}) — falling back to improved offline Vosk")
+
+        # Improved offline Vosk fallback (or Vosk-only mode)
+        emitted, _ = self._process_vosk_utterance(
+            pcm_snapshot=pcm_snapshot,
+            raw_text=vosk_raw,
+            word_results=vosk_words,
+            base_metrics=base_metrics,
+            start_ts_snapshot=start_ts_snapshot,
+            dictating=dictating,
+            last_yield_ref=last_yield_ref,
+            stop_event=stop_event,
+            on_state_fn=on_state_fn,
+            flush_settling_fn=flush_settling_fn,
+        )
+        if emitted is not None:
+            outputs.append(emitted)
+        return outputs
+
+    def listen(
+        self,
+        stop_event=None,
+        calibrate_first: bool = True,
+        on_partial_fn=None,
+        on_state_fn=None,
+    ):
         if not self.ready:
             return
         if stop_event is not None and stop_event.is_set():
@@ -1458,12 +1914,20 @@ class SmartListener(_AudioMixin):
             return
         if stop_event is not None and stop_event.is_set():
             return
-        last_yield_ref = [0.0]
-        max_q_wait_ms = 0.0
-        utterance_start_ts = 0.0
-        last_partial = ""
 
-        print("🔊 Listening for voice commands …\n")
+        local_stop = threading.Event()
+        combo_stop = _CompositeStopEvent(stop_event, local_stop)
+        utterance_q: queue.Queue = queue.Queue(maxsize=16)
+        ingest_done_sentinel = object()
+        ingest_error: list[BaseException | None] = [None]
+        last_yield_ref = [0.0]
+
+        mode_desc = (
+            "Sarvam AI primary + improved offline Vosk fallback"
+            if self._should_use_sarvam()
+            else "Improved offline Vosk"
+        )
+        print(f"🔊 Listening for voice commands ({mode_desc}) …\n")
 
         def _flush_settling(force: bool = False):
             if self._settling_command is None:
@@ -1498,11 +1962,147 @@ class SmartListener(_AudioMixin):
                 word, metrics, last_yield_ref, stop_event, word, "dictation", False
             )
 
+        def _ingest_loop() -> None:
+            utterance_chunks: list = []
+            utterance_pcm = bytearray()
+            max_q_wait_ms = 0.0
+            utterance_start_ts = 0.0
+            last_partial = ""
+            speech_started = False
+            try:
+                for kind, payload, capture_ts, enqueue_ts, dequeue_ts in self._iter_audio_events(
+                    stop_event=combo_stop, emit_idle=True
+                ):
+                    if combo_stop.is_set():
+                        break
+                    if kind == "IDLE":
+                        if utterance_q.empty():
+                            try:
+                                utterance_q.put_nowait(("IDLE", None))
+                            except queue.Full:
+                                pass
+                        continue
+
+                    q_wait_ms = (dequeue_ts - enqueue_ts) * 1000.0
+                    if q_wait_ms > max_q_wait_ms:
+                        max_q_wait_ms = q_wait_ms
+
+                    if kind == "DISCARD":
+                        self._discard_utterance()
+                        utterance_chunks.clear()
+                        utterance_pcm.clear()
+                        max_q_wait_ms = 0.0
+                        utterance_start_ts = 0.0
+                        last_partial = ""
+                        speech_started = False
+                        try:
+                            utterance_q.put_nowait(("DISCARD", None))
+                        except queue.Full:
+                            pass
+                        continue
+
+                    if kind == "AUDIO":
+                        if utterance_start_ts == 0.0:
+                            utterance_start_ts = capture_ts
+                        if not speech_started:
+                            speech_started = True
+                            if on_state_fn is not None:
+                                on_state_fn("listening_speech")
+                        utterance_chunks.append(payload)
+                        pcm_chunk = self._consume_audio_pcm(payload)
+                        if len(utterance_pcm) < SAMPLE_RATE * 12:
+                            utterance_pcm.extend(pcm_chunk)
+                        if on_partial_fn is not None and not self._should_use_sarvam():
+                            try:
+                                pt = json.loads(self._rec.PartialResult()).get("partial", "").strip()
+                                if pt and pt != last_partial:
+                                    last_partial = pt
+                                    on_partial_fn(pt)
+                            except Exception:
+                                pass
+
+                    elif kind == "END":
+                        last_partial = ""
+                        speech_started = False
+                        chunks_snap = utterance_chunks
+                        utterance_chunks = []
+                        pcm_snap = bytes(utterance_pcm)
+                        utterance_pcm.clear()
+                        decode_t0 = time.perf_counter()
+                        vosk_raw, vosk_words = self._finalize_utterance()
+                        vosk_ms = (time.perf_counter() - decode_t0) * 1000.0
+                        start_ts_snap = utterance_start_ts or capture_ts
+                        utterance_start_ts = 0.0
+                        q_wait_snap = max_q_wait_ms
+                        max_q_wait_ms = 0.0
+                        eos_ts = float(payload) if payload else capture_ts
+                        item = (
+                            "END",
+                            (
+                                chunks_snap,
+                                pcm_snap,
+                                vosk_raw,
+                                vosk_words,
+                                vosk_ms,
+                                q_wait_snap,
+                                start_ts_snap,
+                                eos_ts,
+                                self._audio_q.qsize(),
+                            ),
+                        )
+                        try:
+                            utterance_q.put_nowait(item)
+                        except queue.Full:
+                            try:
+                                utterance_q.get_nowait()
+                            except queue.Empty:
+                                pass
+                            try:
+                                utterance_q.put_nowait(item)
+                            except queue.Full:
+                                pass
+            except Exception as exc:
+                ingest_error[0] = exc
+                print(f"❌ Audio ingestion error in SmartAudioIngestThread: {exc}")
+            finally:
+                utterance_chunks.clear()
+                utterance_pcm.clear()
+                try:
+                    utterance_q.put(ingest_done_sentinel, timeout=0.3)
+                except queue.Full:
+                    try:
+                        utterance_q.get_nowait()
+                        utterance_q.put_nowait(ingest_done_sentinel)
+                    except (queue.Empty, queue.Full):
+                        pass
+
+        ingest_thread = threading.Thread(
+            target=_ingest_loop,
+            name="SmartAudioIngestThread",
+            daemon=True,
+        )
+        ingest_thread.start()
+
         try:
-            for kind, payload, capture_ts, enqueue_ts, dequeue_ts in self._iter_audio_events(
-                stop_event=stop_event, emit_idle=True
-            ):
-                if kind == "IDLE":
+            while True:
+                if stop_event is not None and stop_event.is_set():
+                    break
+                if local_stop.is_set():
+                    break
+                try:
+                    msg = utterance_q.get(timeout=0.05)
+                except queue.Empty:
+                    if combo_stop.is_set() or not ingest_thread.is_alive():
+                        break
+                    continue
+
+                if msg is ingest_done_sentinel:
+                    break
+                if stop_event is not None and stop_event.is_set():
+                    break
+
+                ev_kind, ev_data = msg
+                if ev_kind == "IDLE":
                     self._expire_pending_if_needed(time.perf_counter())
                     flushed_d = _flush_dictate_pending(force=False)
                     if flushed_d is not None:
@@ -1512,145 +2112,56 @@ class SmartListener(_AudioMixin):
                         yield flushed_s
                     continue
 
-                q_wait_ms = (dequeue_ts - enqueue_ts) * 1000.0
-                if q_wait_ms > max_q_wait_ms:
-                    max_q_wait_ms = q_wait_ms
-
-                if kind == "DISCARD":
-                    self._discard_utterance()
+                if ev_kind == "DISCARD":
                     self._clear_pending_command()
-                    max_q_wait_ms = 0.0
-                    utterance_start_ts = 0.0
-                    last_partial = ""
                     continue
 
-                if kind == "AUDIO":
-                    if utterance_start_ts == 0.0:
-                        utterance_start_ts = capture_ts
-                        self._expire_pending_if_needed(utterance_start_ts)
-                    self._consume_audio_pcm(payload)
-                    if on_partial_fn is not None:
-                        try:
-                            pt = json.loads(self._rec.PartialResult()).get("partial", "").strip()
-                            if pt and pt != last_partial:
-                                last_partial = pt
-                                on_partial_fn(pt)
-                        except Exception:
-                            pass
-
-                elif kind == "END":
-                    last_partial = ""
-                    decode_t0 = time.perf_counter()
-                    raw_text, word_results = self._finalize_utterance()
-                    decode_done_ts = time.perf_counter()
-                    start_ts_snapshot = utterance_start_ts or capture_ts
-                    utterance_start_ts = 0.0
-                    q_wait_snapshot = max_q_wait_ms
-                    max_q_wait_ms = 0.0
-                    base_metrics = {
-                        "eos_ts": float(payload) if payload else capture_ts,
-                        "decode_ms": (decode_done_ts - decode_t0) * 1000.0,
-                        "max_queue_wait_ms": q_wait_snapshot,
-                        "queue_backlog": self._audio_q.qsize(),
-                    }
-
-                    dictating = (
+                if ev_kind == "END":
+                    (
+                        chunks_snap,
+                        pcm_snap,
+                        vosk_raw,
+                        vosk_words,
+                        vosk_ms,
+                        q_wait_snap,
+                        start_ts_snap,
+                        eos_ts,
+                        q_backlog,
+                    ) = ev_data
+                    dictating = bool(
                         self._is_dictating_fn is not None and self._is_dictating_fn()
                     )
-
-                    if dictating:
-                        self._pending_command = None
-                        self._pending_deadline = 0.0
-                        self._settling_command = None
-                        raw_norm = normalize_command_text(raw_text)
-                        if not raw_norm:
-                            continue
-
-                        if self._dictate_pending is not None:
-                            head = self._dictate_pending
-                            self._dictate_pending = None
-                            self._dictate_deadline = 0.0
-                            self._dictate_metrics = {}
-                            combo = f"{head} {raw_norm}"
-                            if combo in DICTATE_COMPOUND_EXIT_COMMANDS:
-                                out = self._emit_ready_command(
-                                    combo, base_metrics, last_yield_ref, stop_event, raw_norm, "merged_pending", True
-                                )
-                                if out is not None:
-                                    yield out
-                            else:
-                                out = self._emit_ready_command(
-                                    combo, base_metrics, last_yield_ref, stop_event, raw_norm, "dictation", True
-                                )
-                                if out is not None:
-                                    yield out
-                            continue
-
-                        if raw_norm in {"stop", "exit", "quit"}:
-                            self._dictate_pending = raw_norm
-                            self._dictate_deadline = time.perf_counter() + min(1.2, self._pending_timeout_sec)
-                            self._dictate_metrics = base_metrics
-                            self._record_utterance(raw_norm, "held_pending", merged=False, dispatched=None)
-                            continue
-
-                        out = self._emit_ready_command(
-                            raw_norm, base_metrics, last_yield_ref, stop_event, raw_norm, "dictation", False
-                        )
-                        if out is not None:
-                            yield out
-                        continue
-
-                    # Non-dictation path
-                    self._dictate_pending = None
-                    raw_norm = normalize_command_text(raw_text)
-                    if not raw_norm:
-                        continue
-
-                    # If a free-text command is currently settling, inspect incoming fragment
-                    if self._settling_command is not None:
-                        new_head, indep = self._probe_new_command_start(raw_norm)
-                        if new_head is not None or indep is not None:
-                            # Unrelated command / new head arrived: flush settled command first cleanly!
-                            flushed_s = _flush_settling(force=True)
-                            if flushed_s is not None:
-                                yield flushed_s
-                            # Fall through below so raw_norm runs cleanly on its own
-                        else:
-                            merged_text = self._merge_free_text_continuation(self._settling_command, raw_norm)
-                            self._settling_command = merged_text
-                            self._settle_metrics = base_metrics
-                            self._settle_merges += 1
-                            self._record_utterance(raw_norm, "merged_continuation", merged=True, dispatched=None)
-                            if self._settle_merges < 2 and self._settle_sec > 0:
-                                self._settle_deadline = time.perf_counter() + min(0.15, self._settle_sec)
-                            else:
-                                flushed_s = _flush_settling(force=True)
-                                if flushed_s is not None:
-                                    yield flushed_s
-                            continue
-
-                    resolved, was_merged = self._resolve_command_utterance(
-                        raw_text, start_ts_snapshot, word_results=word_results
-                    )
-                    if not resolved:
-                        continue
-
-                    if self._settle_sec > 0 and self._is_free_text_settle_candidate(resolved):
-                        self._settling_command = resolved
-                        self._settle_deadline = time.perf_counter() + self._settle_sec
-                        self._settle_merges = 1 if was_merged else 0
-                        self._settle_metrics = base_metrics
-                        self._record_utterance(raw_norm, "settling", merged=was_merged, dispatched=None)
-                        continue
-
-                    outcome = "merged_pending" if was_merged else "accepted"
-                    out = self._emit_ready_command(
-                        resolved, base_metrics, last_yield_ref, stop_event, raw_norm, outcome, was_merged
-                    )
-                    if out is not None:
-                        yield out
+                    for cmd_out in self._process_completed_utterance(
+                        chunks_snapshot=chunks_snap,
+                        pcm_snapshot=pcm_snap,
+                        vosk_raw=vosk_raw,
+                        vosk_words=vosk_words,
+                        vosk_ms=vosk_ms,
+                        q_wait_snapshot=q_wait_snap,
+                        start_ts_snapshot=start_ts_snap,
+                        eos_ts=eos_ts,
+                        q_backlog=q_backlog,
+                        dictating=dictating,
+                        last_yield_ref=last_yield_ref,
+                        stop_event=stop_event,
+                        on_state_fn=on_state_fn,
+                        flush_settling_fn=_flush_settling,
+                    ):
+                        yield cmd_out
         finally:
+            local_stop.set()
+            ingest_thread.join(timeout=1.5)
+            while not utterance_q.empty():
+                try:
+                    utterance_q.get_nowait()
+                except queue.Empty:
+                    break
             self._clear_pending_command()
+
+        if ingest_error[0] is not None and not (stop_event is not None and stop_event.is_set()):
+            raise RuntimeError(
+                f"Audio ingestion terminated unexpectedly: {ingest_error[0]}"
+            ) from ingest_error[0]
 
 
 # ── Phonetic correction dictionary ───────────────────────────────────────────
@@ -1747,6 +2258,18 @@ PHONETIC_FIXES = {
     "stop twice":   "stop voice",
     "stop choice":  "stop voice",
     "stop voice mode": "stop voice",
+    "stop motionq q":  "stop motionq",
+    "stop motion q":   "stop motionq",
+    "stop motion cue": "stop motionq",
+    "stop motion":     "stop motionq",
+    "exit motionq q":  "exit motionq",
+    "exit motion q":   "exit motionq",
+    "exit motion cue": "exit motionq",
+    "exit motion":     "exit motionq",
+    "quit motionq q":  "quit motionq",
+    "quit motion q":   "quit motionq",
+    "quit motion cue": "quit motionq",
+    "quit motion":     "quit motionq",
     "exit points":  "exit voice",
     "exit boys":    "exit voice",
     "quit points":  "quit voice",
@@ -1783,12 +2306,18 @@ def _apply_phonetic_fixes(text: str, verbose: bool = True) -> str:
             print(f"🔧 Corrected: '{text}' → '{corrected}'")
         return corrected
 
-    # Check all multi-word fixes as substrings
+    # Check all multi-word fixes as whole-phrase boundaries (longest first)
+    import re
     result = text
     for wrong, right in sorted(PHONETIC_FIXES.items(),
                                 key=lambda x: len(x[0]), reverse=True):
-        if " " in wrong and wrong in result:
-            result = result.replace(wrong, right)
+        if " " in wrong:
+            pattern = rf"(?<!\S){re.escape(wrong)}(?!\S)"
+            if re.search(pattern, result):
+                result = re.sub(pattern, right, result)
+                # Avoid double-rewriting when a longer stop-motion variant already matched
+                if wrong in PHONETIC_FIXES and right in ("stop motionq", "exit motionq", "quit motionq"):
+                    break
 
     # Single-word token replacement
     tokens = result.split()

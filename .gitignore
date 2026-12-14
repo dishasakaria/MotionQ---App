@@ -20,14 +20,8 @@ ENV/
 # PyInstaller build and release outputs (keep MotionQ.spec tracked)
 build/
 build_release/
-build_acceptance/
-build_wake_acceptance/
-build_caption_acceptance/
 dist/
 dist_release/
-dist_acceptance/
-dist_wake_acceptance/
-dist_caption_acceptance/
 *.manifest
 
 # Vosk models (default model/ and model-en-in/ remain tracked on main;

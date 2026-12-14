@@ -62,13 +62,13 @@ _HALLUCINATION_PHRASES = {
 
 _DICTATION_EXIT_RE = re.compile(
     r"^(stop dictating|stop dictation|exit dictation|stop voice|exit voice|"
-    r"quit voice|stop motion\s*q|stop motion\s*cue|exit motion\s*q|"
-    r"close motion\s*q|shut down motion\s*q)[\.\!\?]*$",
+    r"quit voice|stop motion(?:\s*(?:q|cue|queue))*|exit motion(?:\s*(?:q|cue|queue))*|"
+    r"quit motion(?:\s*(?:q|cue|queue))*|close motion\s*q|shut down motion\s*q)[\.\!\?]*$",
     re.IGNORECASE,
 )
 
 _STOP_MOTIONQ_RE = re.compile(
-    r"^(stop|exit|quit|close|shut down|turn off)\s+(motion\s*q|motion\s*cue|motion\s*queue|motionq)[\.\!\?]*$",
+    r"^(stop|exit|quit|close|shut down|turn off)\s+motion(?:\s*(?:q|cue|queue))*[\.\!\?]*$",
     re.IGNORECASE,
 )
 
@@ -127,7 +127,11 @@ def normalize_motionq_phrases(text: str) -> str:
 
 def is_stop_motionq_phrase(text: str) -> bool:
     norm = normalize_command_text(text)
-    if norm in ("stop motionq", "exit motionq", "quit motionq", "close motionq", "shut down motionq"):
+    if norm in (
+        "stop motion", "stop motionq", "stop motionq q", "exit motion", "exit motionq",
+        "exit motionq q", "quit motion", "quit motionq", "quit motionq q",
+        "close motionq", "shut down motionq",
+    ):
         return True
     return bool(_STOP_MOTIONQ_RE.match(norm))
 
@@ -301,10 +305,15 @@ def normalize_conversational_command(raw_text: str) -> str:
     if m:
         return f"open {m.group(1).strip()}"
 
-    # YouTube natural requests ("play lo fi beats on youtube", "watch python tutorial on youtube")
+    # YouTube natural requests ("play lo fi beats on youtube", "play anime video", "watch python tutorial on youtube")
     m = re.match(r"^(?:play|watch|open|find)\s+(.+?)\s+on youtube$", norm)
     if m:
         return f"youtube {m.group(1).strip()}"
+    m = re.match(r"^play\s+(.+)$", norm)
+    if m:
+        play_arg = m.group(1).strip()
+        if play_arg not in ("video", "music", "song", "pause", "next", "previous") and not play_arg.startswith("macro "):
+            return f"youtube {play_arg}"
 
     # Search idioms ("google climate change", "look up neural networks")
     m = re.match(r"^(?:google|look up|search about|search web for|find online)\s+(.+)$", norm)
@@ -715,7 +724,8 @@ class WisprGroqListener(_AudioMixin):
         ingest_error: list[BaseException | None] = [None]
         last_yield = 0.0
 
-        print("🔊 Listening for voice commands (Wispr Flow mode) …\n")
+        mode_tag = "Wispr Flow mode" if self._groq_enabled() else "Offline Vosk mode"
+        print(f"🔊 Listening for voice commands ({mode_tag}) …\n")
 
         def _ingest_loop() -> None:
             utterance_chunks: list[np.ndarray] = []

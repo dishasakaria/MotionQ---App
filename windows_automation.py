@@ -246,7 +246,6 @@ class WindowsAppLauncher:
             pass
 
     def resolve_app(self, spoken_name: str) -> dict[str, str] | None:
-        self._ensure_loaded()
         q = _norm_label(spoken_name)
         if not q:
             return None
@@ -256,6 +255,11 @@ class WindowsAppLauncher:
                 return {"name": spoken_name, "kind": "uri", "target": alias}
             q = _norm_label(alias)
 
+        if q in _BUILTIN_EXEC:
+            kind, target = _BUILTIN_EXEC[q]
+            return {"name": q, "kind": kind, "target": target}
+
+        self._ensure_loaded()
         if q in self._apps:
             return self._apps[q]
 

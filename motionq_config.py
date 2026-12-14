@@ -94,6 +94,9 @@ def _env_float(name: str, default: float) -> float:
 
 @dataclass(frozen=True)
 class MotionQConfig:
+    sarvam_api_key: str
+    sarvam_timeout_sec: float
+    sarvam_language_code: str
     groq_api_key: str
     groq_stt_model: str
     groq_llm_model: str
@@ -107,11 +110,16 @@ class MotionQConfig:
 def get_config() -> MotionQConfig:
     """Load .env if needed and return typed MotionQ runtime configuration."""
     load_motionq_env()
-    engine = os.environ.get("MOTIONQ_VOICE_ENGINE", "auto").strip().lower()
-    if engine not in ("auto", "groq", "vosk"):
-        engine = "auto"
+    engine = os.environ.get("MOTIONQ_VOICE_ENGINE", "hybrid").strip().lower()
+    if engine not in ("hybrid", "sarvam", "vosk", "auto", "groq"):
+        engine = "hybrid"
 
     return MotionQConfig(
+        sarvam_api_key=os.environ.get("SARVAM_API_KEY", "").strip(),
+        sarvam_timeout_sec=max(1.0, _env_float("SARVAM_TIMEOUT", 4.5)),
+        sarvam_language_code=(
+            os.environ.get("SARVAM_LANGUAGE_CODE", "unknown").strip() or "unknown"
+        ),
         groq_api_key=os.environ.get("GROQ_API_KEY", "").strip(),
         groq_stt_model=os.environ.get(
             "GROQ_STT_MODEL", "whisper-large-v3-turbo"

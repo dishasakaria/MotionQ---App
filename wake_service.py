@@ -56,8 +56,10 @@ load_motionq_env()
 WAKE_PHRASES = {
     "start motion q": "START_MOTIONQ",
     "start motion cue": "START_MOTIONQ",
+    "start motion": "START_MOTIONQ",
     "wake motion q": "START_MOTIONQ",
     "wake motion cue": "START_MOTIONQ",
+    "wake motion": "START_MOTIONQ",
 }
 WAKE_CONFIDENCE_THRESHOLD = 0.48
 WAKE_PHRASE_THRESHOLDS = {phrase: WAKE_CONFIDENCE_THRESHOLD for phrase in WAKE_PHRASES}
@@ -192,7 +194,12 @@ def resolve_motionq_executable(prefer_source: bool = False) -> tuple[list[str], 
             return [dist_exe], os.path.dirname(dist_exe)
 
     main_py = os.path.join(repo_dir, "mainController.py")
-    return [sys.executable, main_py], repo_dir
+    py_exe = sys.executable
+    if os.path.basename(py_exe).lower() == "pythonw.exe":
+        cand_py = os.path.join(os.path.dirname(os.path.abspath(py_exe)), "python.exe")
+        if os.path.isfile(cand_py):
+            py_exe = cand_py
+    return [py_exe, main_py], repo_dir
 
 
 def resolve_wake_executable() -> tuple[str, str, str]:
@@ -727,6 +734,7 @@ def run_wake_loop(
             cooldown=2.0,
             model_name="model",
             confidence_threshold=0.70,
+            silence_timeout_sec=0.70,
             exact_phrases=WAKE_PHRASES,
             exact_phrase_thresholds=WAKE_PHRASE_THRESHOLDS,
             diagnostics=True,
@@ -824,7 +832,15 @@ def run_wake_loop(
                 tray.show_balloon("Starting MotionQ", "MotionQ is opening. Say 'stop motionq' anytime to stop.")
 
             try:
-                proc = subprocess.Popen(cmd, cwd=cwd)
+                popen_kwargs: dict = {"cwd": cwd}
+                if (
+                    os.name == "nt"
+                    and len(cmd) >= 2
+                    and os.path.basename(cmd[0]).lower() == "python.exe"
+                    and os.path.basename(sys.executable).lower() == "pythonw.exe"
+                ):
+                    popen_kwargs["creationflags"] = subprocess.CREATE_NEW_CONSOLE
+                proc = subprocess.Popen(cmd, **popen_kwargs)
                 with active_proc_lock:
                     active_proc[0] = proc
                 _log(f"MotionQ launched (PID={proc.pid}); wake service dormant while MotionQ owns camera/mic.")
